@@ -1,6 +1,7 @@
 import time, re, itertools
 from datetime import datetime, timezone, timedelta
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 import numpy as np
 import requests
@@ -12,6 +13,26 @@ from google.oauth2.service_account import Credentials
 st.set_page_config(page_title="競艇AI予想ダッシュボード", page_icon="🚤", layout="wide", initial_sidebar_state="collapsed")
 JST = timezone(timedelta(hours=9))
 SPREADSHEET_NAME = "BOAT_AI_DB"
+
+def keep_screen_awake():
+    components.html(
+        """
+        <script>
+        async function requestWakeLock() {
+            try {
+                if ('wakeLock' in navigator) {
+                    await navigator.wakeLock.request('screen');
+                }
+            } catch (err) {}
+        }
+        requestWakeLock();
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') requestWakeLock();
+        });
+        </script>
+        """,
+        height=0,
+    )
 
 def connect_spreadsheet():
     try:
@@ -311,7 +332,7 @@ with tabs[0]:
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
 with tabs[1]:
-    st.markdown("指定した日付範囲（最大7日間）の過去レース（1日12R）を一括取得し、日ごとに自動保存して **LightGBMモデル** を強化します。")
+    st.markdown("実行中は**画面スリープを自動防止**し、すでに取得済みのレースは**自動スキップ**して続きから保存します。")
     now_jst = datetime.now(JST).date()
     d1, d2 = st.columns(2)
     with d1:
@@ -325,16 +346,27 @@ with tabs[1]:
         if start_dt > end_dt:
             st.error("開始日は終了日以前の日付を指定してください。")
         elif (end_dt - start_dt).days >= 7:
-            st.error("タイムアウト防止のため、1回あたりの指定は最大7日間（1週間分）までにしてください。")
+            st.error("1回あたりの指定は最大7日間（1週間分）までにしてください。")
         else:
+            keep_screen_awake()
+            existing_t = load_sheet_df("train")
+            done_keys = set()
+            if not existing_t.empty and all(c in existing_t.columns for c in ["date", "jcd", "rno"]):
+                for _, er in existing_t[["date", "jcd", "rno"]].drop_duplicates().iterrows():
+                    done_keys.add((str(er["date"]), str(er["jcd"]).zfill(2), int(er["rno"])))
+
             date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range((end_dt - start_dt).days + 1)]
             total_steps = len(date_list) * 12
-            prog = st.progress(0, text="一括取得を開始します...")
-            step_cnt, total_saved_rows = 0, 0
+            prog = st.progress(0, text="一括取得を開始します（画面スリープ防止ON）...")
+            step_cnt, total_saved_rows, skip_cnt = 0, 0, 0
             for hd_str in date_list:
                 f_day, t_day = [], []
                 for r in range(1, 13):
                     step_cnt += 1
+                    if (hd_str, bulk_jcd, r) in done_keys:
+                        skip_cnt += 1
+                        prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R は保存済のためスキップ ({step_cnt}/{total_steps})")
+                        continue
                     prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R を取得中... ({step_cnt}/{total_steps})")
                     df_r = get_race_data(bulk_jcd, r, hd_str)
                     if not df_r.empty:
@@ -352,10 +384,10 @@ with tabs[1]:
                     if save_sheet_df("train", all_t_day, key_cols=["date", "jcd", "rno", "waku"]):
                         total_saved_rows += len(all_t_day)
             prog.empty()
-            if total_saved_rows == 0:
+            if total_saved_rows == 0 and skip_cnt == 0:
                 st.warning("指定期間に対象場の開催データが見つかりませんでした。別の開催場または日程をお試しください。")
             else:
-                st.success(f"🎉 合計 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を学習DBに保存しました！LightGBMモデルが稼働します。")
+                st.success(f"🎉 新規 {total_saved_rows} 行を保存しました（保存済スキップ: {skip_cnt}R）！")
 
 with tabs[2]:
     c1, c2 = st.columns(2)
