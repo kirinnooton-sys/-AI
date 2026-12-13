@@ -113,7 +113,7 @@ VENUE_FEATURES = {
     "24": {"water": 1, "in1": 0.64, "sashi": 0.17, "makuri": 0.11, "out_ren": 0.10, "swing": 0, "straight": 1},
 }
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36"}
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"}
 
 def fetch_soup(url):
     try:
@@ -135,50 +135,92 @@ def grade_to_num(g):
     return {"A1": 4, "A2": 3, "B1": 2, "B2": 1}.get(str(g).strip(), 2)
 
 def get_race_data(jcd, rno, hd):
-    soup_list = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/racelist?rno={rno}&jcd={jcd}&hd={hd}")
+    jcd_str = str(jcd).zfill(2)
+    soup_list = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/racelist?rno={rno}&jcd={jcd_str}&hd={hd}")
     if not soup_list:
         return pd.DataFrame()
+
     rows = []
-    for idx, tb in enumerate(soup_list.select("div.table1 table tbody.is-fs12")[:6], start=1):
-        tds = tb.find_all("td")
+    # tbody.is-fs12 だけでなく全 tbody から選手枠ブロックを柔軟に検出
+    candidate_tbodies = soup_list.select("div.table1 table tbody")
+    for tb in candidate_tbodies:
+        first_tr = tb.find("tr")
+        if not first_tr:
+            continue
+        tds = first_tr.find_all("td")
         if len(tds) < 8:
             continue
+        waku_txt = tds[0].get_text(strip=True)
+        if waku_txt not in ["1", "2", "3", "4", "5", "6"]:
+            continue
+        waku_num = int(waku_txt)
+        if any(r["waku"] == waku_num for r in rows):
+            continue
+
         info = tds[2].get_text(" ", strip=True)
         m_id = re.search(r"(\d{4})", info)
+        if not m_id:
+            continue
         m_gr = re.search(r"(A1|A2|B1|B2)", info)
-        lines = [l.strip() for l in tds[2].stripped_strings]
-        nat = [parse_float(x) for x in tds[4].stripped_strings]
-        loc = [parse_float(x) for x in tds[5].stripped_strings]
-        mot = [parse_float(x) for x in tds[6].stripped_strings]
-        bot = [parse_float(x) for x in tds[7].stripped_strings]
+        lines = [l.strip() for l in tds[2].stripped_strings if l.strip()]
+        # 選手名の抽出（4桁IDや級別・支部を除いた文字列）
+        name_candidates = [l for l in lines if not re.search(r"^\d{4}|A1|A2|B1|B2|/|歳|kg", l)]
+        name = name_candidates[0] if name_candidates else (lines[2] if len(lines) >= 3 else f"選手{waku_num}")
+
+        nat = [parse_float(x) for x in tds[4].stripped_strings if not np.isnan(parse_float(x))]
+        loc = [parse_float(x) for x in tds[5].stripped_strings if not np.isnan(parse_float(x))]
+        mot = [parse_float(x) for x in tds[6].stripped_strings if not np.isnan(parse_float(x))]
+        bot = [parse_float(x) for x in tds[7].stripped_strings if not np.isnan(parse_float(x))]
+
         grade = m_gr.group(1) if m_gr else "B1"
         nat_win = nat[0] if len(nat) > 0 else 5.0
         nat_2ren = nat[1] if len(nat) > 1 else 30.0
         rows.append({
-            "date": str(hd), "jcd": str(jcd).zfill(2), "venue": VENUE_CODES.get(str(jcd).zfill(2), ""),
-            "rno": int(rno), "waku": idx, "racer_id": m_id.group(1) if m_id else f"000{idx}",
-            "name": lines[2] if len(lines) >= 3 else f"選手{idx}", "grade": grade, "grade_num": grade_to_num(grade),
+            "date": str(hd), "jcd": jcd_str, "venue": VENUE_CODES.get(jcd_str, ""),
+            "rno": int(rno), "waku": waku_num, "racer_id": m_id.group(1),
+            "name": name, "grade": grade, "grade_num": grade_to_num(grade),
             "nat_win": nat_win, "nat_2ren": nat_2ren,
             "loc_win": loc[0] if len(loc) > 0 else nat_win, "loc_2ren": loc[1] if len(loc) > 1 else nat_2ren,
-            "motor_no": int(mot[0]) if len(mot) > 0 and not np.isnan(mot[0]) else 0,
+            "motor_no": int(mot[0]) if len(mot) > 0 else 0,
             "motor_2ren": mot[1] if len(mot) > 1 else 30.0, "boat_2ren": bot[1] if len(bot) > 1 else 30.0,
-            "ex_time": np.nan, "st_ex": np.nan, "course_ex": idx, "tilt": 0.0
+            "ex_time": np.nan, "st_ex": np.nan, "course_ex": waku_num, "tilt": 0.0
         })
+        if len(rows) == 6:
+            break
+
     if len(rows) < 6:
         return pd.DataFrame()
-    df = pd.DataFrame(rows)
-    soup_b = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd}&hd={hd}")
+
+    df = pd.DataFrame(rows).sort_values("waku").reset_index(drop=True)
+
+    # 直前情報（展示タイム・チルト・スタート展示）の取得
+    soup_b = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd_str}&hd={hd}")
     if soup_b:
-        tbls = soup_b.select("div.table1 table")
-        if len(tbls) >= 2:
-            for i, tr in enumerate(tbls[1].select("tbody tr")[:6]):
-                tds = tr.find_all("td")
-                if len(tds) >= 6:
-                    df.loc[i, "ex_time"] = parse_float(tds[4].get_text(strip=True))
-                    df.loc[i, "tilt"] = parse_float(tds[5].get_text(strip=True), 0.0)
-        for ci, tr in enumerate(soup_b.select("table.is-w495 tbody tr")[:6], start=1):
+        for tb in soup_b.select("div.table1 table tbody"):
+            tr = tb.find("tr")
+            if not tr:
+                continue
+            tds = tr.find_all("td")
+            if len(tds) >= 6:
+                wk_t = tds[0].get_text(strip=True)
+                if wk_t in ["1", "2", "3", "4", "5", "6"]:
+                    w = int(wk_t)
+                    ex_val = parse_float(tds[4].get_text(strip=True))
+                    tl_val = parse_float(tds[5].get_text(strip=True), 0.0)
+                    if not np.isnan(ex_val) and 6.0 <= ex_val <= 7.8:
+                        df.loc[df["waku"] == w, "ex_time"] = ex_val
+                        df.loc[df["waku"] == w, "tilt"] = tl_val
+
+        # スタート展示並び（table.is-w495 または スタート展示テーブル）
+        st_trs = soup_b.select("table.is-w495 tbody tr")
+        if not st_trs:
+            for tbl in soup_b.select("div.table1 table"):
+                if "スタート展示" in tbl.get_text():
+                    st_trs = tbl.select("tbody tr")
+                    break
+        for ci, tr in enumerate(st_trs[:6], start=1):
             txt = tr.get_text(" ", strip=True)
-            mw = re.search(r"^([1-6])", txt)
+            mw = re.search(r"([1-6])", txt)
             ms = re.search(r"(F?\.\d{2})", txt)
             if mw:
                 w = int(mw.group(1))
@@ -186,6 +228,7 @@ def get_race_data(jcd, rno, hd):
                 if ms:
                     s = ms.group(1)
                     df.loc[df["waku"] == w, "st_ex"] = -float(s[1:]) if s.startswith("F") else float(s)
+
     return add_interaction_features(df)
 
 def add_interaction_features(df):
@@ -213,20 +256,26 @@ def add_interaction_features(df):
     return df
 
 def get_race_result(jcd, rno, hd):
-    soup = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/raceresult?rno={rno}&jcd={jcd}&hd={hd}")
+    jcd_str = str(jcd).zfill(2)
+    soup = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/raceresult?rno={rno}&jcd={jcd_str}&hd={hd}")
     if not soup:
         return None
-    tbls = soup.select("div.table1 table")
-    if not tbls:
-        return None
-    ranks = {}
-    for tr in tbls[0].select("tbody tr")[:6]:
-        tds = tr.find_all("td")
-        if len(tds) >= 2:
-            rk, wk = tds[0].get_text(strip=True), tds[1].get_text(strip=True)
-            if rk.isdigit() and wk.isdigit():
-                ranks[int(wk)] = int(rk)
-    return ranks if len(ranks) >= 3 else None
+    for tbl in soup.select("div.table1 table"):
+        if "着" in tbl.get_text() and "枠" in tbl.get_text():
+            ranks = {}
+            for tr in tbl.select("tbody tr")[:6]:
+                tds = tr.find_all("td")
+                if len(tds) >= 2:
+                    rk_txt = tds[0].get_text(strip=True)
+                    wk_txt = tds[1].get_text(strip=True)
+                    # 全角数字対応
+                    rk_norm = rk_txt.translate(str.maketrans("１２３４５６", "123456"))
+                    wk_norm = wk_txt.translate(str.maketrans("１２３４５６", "123456"))
+                    if rk_norm.isdigit() and wk_norm.isdigit():
+                        ranks[int(wk_norm)] = int(rk_norm)
+            if len(ranks) >= 3:
+                return ranks
+    return None
 
 FEATURE_COLS = [
     "waku", "course_ex", "grade_num", "nat_win", "nat_2ren", "loc_win", "loc_2ren",
@@ -326,7 +375,6 @@ with tabs[0]:
                 top_row = df_p.sort_values("p1", ascending=False).iloc[0]
                 tks = generate_trifecta_tickets(df_p, top_n=6)
                 top_combos = " / ".join(tks["買い目"].tolist())
-                # 狙い目判定ロジック
                 tag = None
                 score = 0.0
                 if p1_in >= 0.62 and int(top_row["waku"]) == 1:
@@ -348,7 +396,7 @@ with tabs[0]:
                 time.sleep(0.15)
         prog.empty()
         if not picks:
-            st.warning("条件に合致する狙い目レースが見つかりませんでした（開催時間前・直前情報未公開の可能性もあります）。")
+            st.warning("条件に合致する狙い目レースが見つかりませんでした。")
         else:
             res_picks = pd.DataFrame(picks).sort_values("_score", ascending=False).drop(columns=["_score"]).reset_index(drop=True)
             st.session_state["scan_picks"] = res_picks
@@ -395,16 +443,17 @@ with tabs[1]:
         st.subheader("🎫 推奨3連単フォーメーション（上位12点）")
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
-# --- タブ2: 過去一括学習 ---
+# --- タブ2: 過去一括学習（全開催場自動検出対応） ---
 with tabs[2]:
-    st.markdown("実行中は**画面スリープを自動防止**し、取得済みレースは**自動スキップ**します。")
+    st.markdown("**「00:全開催場（自動検出）」**を選ぶと、その日に開催していた全競艇場を自動で探し出して一括学習します。")
     now_jst = datetime.now(JST).date()
     d1, d2 = st.columns(2)
     with d1:
-        start_dt = st.date_input("開始日", value=now_jst - timedelta(days=3), max_value=now_jst - timedelta(days=1), key="bulk_s")
+        start_dt = st.date_input("開始日", value=now_jst - timedelta(days=1), max_value=now_jst - timedelta(days=1), key="bulk_s")
     with d2:
         end_dt = st.date_input("終了日", value=now_jst - timedelta(days=1), max_value=now_jst - timedelta(days=1), key="bulk_e")
-    bulk_v = st.selectbox("対象競艇場", [f"{k}:{v}" for k, v in VENUE_CODES.items()], index=3, key="bulk_v")
+    bulk_options = ["00:全開催場（自動検出）"] + [f"{k}:{v}" for k, v in VENUE_CODES.items()]
+    bulk_v = st.selectbox("対象競艇場", bulk_options, index=0, key="bulk_v")
     bulk_jcd = bulk_v.split(":")[0]
 
     if st.button("🚀 指定期間の過去レースを一括取得してAIに学習させる", type="primary", use_container_width=True):
@@ -419,39 +468,52 @@ with tabs[2]:
             if not existing_t.empty and all(c in existing_t.columns for c in ["date", "jcd", "rno"]):
                 for _, er in existing_t[["date", "jcd", "rno"]].drop_duplicates().iterrows():
                     done_keys.add((str(er["date"]), str(er["jcd"]).zfill(2), int(er["rno"])))
+
+            target_jcds = list(VENUE_CODES.keys()) if bulk_jcd == "00" else [bulk_jcd]
             date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range((end_dt - start_dt).days + 1)]
-            total_steps = len(date_list) * 12
-            prog = st.progress(0, text="一括取得を開始します...")
+            total_steps = len(date_list) * len(target_jcds)
+            prog = st.progress(0, text="開催場の確認と一括取得を開始します...")
             step_cnt, total_saved_rows, skip_cnt = 0, 0, 0
+
             for hd_str in date_list:
                 f_day, t_day = [], []
-                for r in range(1, 13):
+                for jcd in target_jcds:
                     step_cnt += 1
-                    if (hd_str, bulk_jcd, r) in done_keys:
-                        skip_cnt += 1
-                        prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R は保存済スキップ ({step_cnt}/{total_steps})")
-                        continue
-                    prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R を取得中... ({step_cnt}/{total_steps})")
-                    df_r = get_race_data(bulk_jcd, r, hd_str)
-                    if not df_r.empty:
-                        f_day.append(df_r)
-                        ranks = get_race_result(bulk_jcd, r, hd_str)
-                        if ranks:
-                            df_t = df_r.copy()
-                            df_t["rank"] = df_t["waku"].astype(int).map(ranks)
-                            t_day.append(df_t.dropna(subset=["rank"]))
-                    time.sleep(0.35)
+                    v_label = f"{jcd}:{VENUE_CODES[jcd]}"
+                    prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {v_label} を確認・取得中... ({step_cnt}/{total_steps})")
+
+                    df_1r = pd.DataFrame()
+                    if (hd_str, jcd, 1) not in done_keys:
+                        df_1r = get_race_data(jcd, 1, hd_str)
+                        if df_1r.empty:
+                            continue
+
+                    for r in range(1, 13):
+                        if (hd_str, jcd, r) in done_keys:
+                            skip_cnt += 1
+                            continue
+                        df_r = get_race_data(jcd, r, hd_str) if r > 1 else df_1r
+                        if not df_r.empty:
+                            f_day.append(df_r)
+                            ranks = get_race_result(jcd, r, hd_str)
+                            if ranks:
+                                df_t = df_r.copy()
+                                df_t["rank"] = df_t["waku"].astype(int).map(ranks)
+                                t_day.append(df_t.dropna(subset=["rank"]))
+                        time.sleep(0.2)
+
                 if f_day:
                     save_sheet_df("features", pd.concat(f_day, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"])
                 if t_day:
                     all_t_day = pd.concat(t_day, ignore_index=True)
                     if save_sheet_df("train", all_t_day, key_cols=["date", "jcd", "rno", "waku"]):
                         total_saved_rows += len(all_t_day)
+
             prog.empty()
             if total_saved_rows == 0 and skip_cnt == 0:
-                st.warning("指定期間に対象場の開催データが見つかりませんでした。")
+                st.warning("指定期間に開催データが見つかりませんでした。")
             else:
-                st.success(f"🎉 新規 {total_saved_rows} 行を保存しました（保存済スキップ: {skip_cnt}R）！")
+                st.success(f"🎉 新規 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を保存しました（保存済スキップ: {skip_cnt}R）！")
 
 # --- タブ3: 結果回収 ---
 with tabs[3]:
