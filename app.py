@@ -19,16 +19,10 @@ def keep_screen_awake():
         """
         <script>
         async function requestWakeLock() {
-            try {
-                if ('wakeLock' in navigator) {
-                    await navigator.wakeLock.request('screen');
-                }
-            } catch (err) {}
+            try { if ('wakeLock' in navigator) { await navigator.wakeLock.request('screen'); } } catch (err) {}
         }
         requestWakeLock();
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') requestWakeLock();
-        });
+        document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') requestWakeLock(); });
         </script>
         """,
         height=0,
@@ -123,7 +117,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chr
 
 def fetch_soup(url):
     try:
-        res = requests.get(url, headers=HEADERS, timeout=12)
+        res = requests.get(url, headers=HEADERS, timeout=10)
         if res.status_code == 200:
             res.encoding = res.apparent_encoding
             return BeautifulSoup(res.text, "html.parser")
@@ -242,40 +236,47 @@ FEATURE_COLS = [
     "in1_trust_score", "sashi_fit", "makuri_fit", "out_fit", "power_index"
 ]
 
-def predict_probabilities(df_race, train_df):
+def train_models(train_df):
+    if train_df.empty or "rank" not in train_df.columns or len(train_df) < 60:
+        return None, None
+    vt = train_df.dropna(subset=["rank"]).copy()
+    vt["rank"] = pd.to_numeric(vt["rank"], errors="coerce")
+    vt = vt.dropna(subset=["rank"])
+    if len(vt) < 60:
+        return None, None
+    for c in FEATURE_COLS:
+        if c not in vt.columns:
+            vt[c] = 0.0
+        vt[c] = pd.to_numeric(vt[c], errors="coerce").fillna(0.0)
+    m1 = lgb.LGBMClassifier(n_estimators=80, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1)
+    m3 = lgb.LGBMClassifier(n_estimators=80, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1)
+    m1.fit(vt[FEATURE_COLS], (vt["rank"] == 1).astype(int))
+    m3.fit(vt[FEATURE_COLS], (vt["rank"] <= 3).astype(int))
+    return m1, m3
+
+def predict_with_models(df_race, m1, m3):
     df_race = df_race.copy()
-    use_ml = False
-    if not train_df.empty and "rank" in train_df.columns and len(train_df) >= 60:
-        vt = train_df.dropna(subset=["rank"]).copy()
-        vt["rank"] = pd.to_numeric(vt["rank"], errors="coerce")
-        vt = vt.dropna(subset=["rank"])
-        if len(vt) >= 60:
-            for c in FEATURE_COLS:
-                if c not in vt.columns:
-                    vt[c] = 0.0
-                vt[c] = pd.to_numeric(vt[c], errors="coerce").fillna(0.0)
-                df_race[c] = pd.to_numeric(df_race[c], errors="coerce").fillna(0.0)
-            m1 = lgb.LGBMClassifier(n_estimators=80, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1)
-            m3 = lgb.LGBMClassifier(n_estimators=80, learning_rate=0.05, max_depth=4, random_state=42, verbose=-1)
-            m1.fit(vt[FEATURE_COLS], (vt["rank"] == 1).astype(int))
-            m3.fit(vt[FEATURE_COLS], (vt["rank"] <= 3).astype(int))
-            p1 = m1.predict_proba(df_race[FEATURE_COLS])[:, 1]
-            p3 = m3.predict_proba(df_race[FEATURE_COLS])[:, 1]
-            df_race["p1"] = p1 / p1.sum()
-            df_race["p3"] = p3 / p3.sum() * 3.0
-            use_ml = True
-    if not use_ml:
-        base_c = {1: 2.3, 2: 1.1, 3: 1.0, 4: 0.9, 5: 0.55, 6: 0.45}
-        raw_s = []
-        for _, r in df_race.iterrows():
-            cw = base_c.get(int(r["course_ex"]), 0.5) * ((r["v_in1"] / 0.55) if int(r["course_ex"]) == 1 else 1.0)
-            sc = cw * np.exp(0.28 * r["win_diff_mean"] + 0.025 * r["motor_diff_mean"] - 12.0 * r["ex_diff_best"] - 3.5 * r["st_diff_mean"])
-            raw_s.append(max(sc, 0.01))
-        raw_s = np.array(raw_s)
-        df_race["p1"] = raw_s / raw_s.sum()
-        p3_r = np.power(raw_s, 0.65)
-        df_race["p3"] = p3_r / p3_r.sum() * 3.0
-    return df_race, use_ml
+    if m1 is not None and m3 is not None:
+        for c in FEATURE_COLS:
+            if c not in df_race.columns:
+                df_race[c] = 0.0
+            df_race[c] = pd.to_numeric(df_race[c], errors="coerce").fillna(0.0)
+        p1 = m1.predict_proba(df_race[FEATURE_COLS])[:, 1]
+        p3 = m3.predict_proba(df_race[FEATURE_COLS])[:, 1]
+        df_race["p1"] = p1 / p1.sum()
+        df_race["p3"] = p3 / p3.sum() * 3.0
+        return df_race, True
+    base_c = {1: 2.3, 2: 1.1, 3: 1.0, 4: 0.9, 5: 0.55, 6: 0.45}
+    raw_s = []
+    for _, r in df_race.iterrows():
+        cw = base_c.get(int(r["course_ex"]), 0.5) * ((r["v_in1"] / 0.55) if int(r["course_ex"]) == 1 else 1.0)
+        sc = cw * np.exp(0.28 * r["win_diff_mean"] + 0.025 * r["motor_diff_mean"] - 12.0 * r["ex_diff_best"] - 3.5 * r["st_diff_mean"])
+        raw_s.append(max(sc, 0.01))
+    raw_s = np.array(raw_s)
+    df_race["p1"] = raw_s / raw_s.sum()
+    p3_r = np.power(raw_s, 0.65)
+    df_race["p3"] = p3_r / p3_r.sum() * 3.0
+    return df_race, False
 
 def generate_trifecta_tickets(df_race, top_n=12):
     probs = dict(zip(df_race["waku"].astype(int), df_race["p1"]))
@@ -294,9 +295,71 @@ db_status = "☁️ SheetsDB接続済" if sh_conn is not None else f"⚠️ Shee
 st.title("🚤 競艇AI予想ダッシュボード")
 st.caption(f"ステータス: **{db_status}** ｜ 保存先: `{SPREADSHEET_NAME}`")
 
-tabs = st.tabs(["🎯 レース予想", "📚 過去一括学習", "🏁 結果回収", "📊 蓄積確認"])
+tabs = st.tabs(["🔥 狙い目抽出", "🎯 個別予想", "📚 過去一括学習", "🏁 結果回収", "📊 蓄積確認"])
 
+# --- タブ0: 本日の狙い目レース自動抽出 ---
 with tabs[0]:
+    st.markdown("指定日の開催場・全レースを横断スキャンし、**「鉄板イン信頼レース」**と**「高配当・穴狙いレース」**を自動抽出します。")
+    sc1, sc2 = st.columns([2, 2])
+    with sc1:
+        scan_hd = st.text_input("スキャン開催日 (YYYYMMDD)", value=datetime.now(JST).strftime("%Y%m%d"), key="scan_hd")
+    with sc2:
+        scan_mode = st.selectbox("対象場範囲", ["全24場スキャン", "勝負5場のみ（戸田・江戸川・平和島・住之江・大村）"])
+
+    if st.button("🔥 本日の狙い目レースを全場スキャンして抽出", type="primary", use_container_width=True):
+        keep_screen_awake()
+        target_jcds = list(VENUE_CODES.keys()) if scan_mode == "全24場スキャン" else ["02", "03", "04", "12", "24"]
+        m1, m3 = train_models(load_sheet_df("train"))
+        prog = st.progress(0, text="開催場とレースデータをスキャン中...")
+        picks = []
+        for idx_v, jcd in enumerate(target_jcds, start=1):
+            prog.progress(int(idx_v / len(target_jcds) * 100), text=f"{jcd}:{VENUE_CODES[jcd]} を確認中... ({idx_v}/{len(target_jcds)}場)")
+            df_1 = get_race_data(jcd, 1, scan_hd)
+            if df_1.empty:
+                continue
+            for r in range(1, 13):
+                df_r = df_1 if r == 1 else get_race_data(jcd, r, scan_hd)
+                if df_r.empty:
+                    continue
+                df_p, is_ml = predict_with_models(df_r, m1, m3)
+                p1_in = float(df_p.loc[df_p["waku"] == 1, "p1"].values[0])
+                top_row = df_p.sort_values("p1", ascending=False).iloc[0]
+                tks = generate_trifecta_tickets(df_p, top_n=6)
+                top_combos = " / ".join(tks["買い目"].tolist())
+                # 狙い目判定ロジック
+                tag = None
+                score = 0.0
+                if p1_in >= 0.62 and int(top_row["waku"]) == 1:
+                    tag = "🛡️ 鉄板イン信頼◎"
+                    score = p1_in * 100
+                elif p1_in <= 0.34 and float(top_row["p1"]) >= 0.24 and int(top_row["waku"]) != 1:
+                    tag = f"💣 穴狙い({int(top_row['waku'])}号艇軸)"
+                    score = (1.0 - p1_in) * 50 + float(top_row["p1"]) * 100
+                if tag:
+                    picks.append({
+                        "タイプ": tag,
+                        "場・R": f"{jcd}:{VENUE_CODES[jcd]} {r}R",
+                        "本命軸": f"{int(top_row['waku'])}枠 {top_row['name']}",
+                        "1枠1着率": f"{round(p1_in*100, 1)}%",
+                        "軸1着率": f"{round(float(top_row['p1'])*100, 1)}%",
+                        "推奨3連単(上位6点)": top_combos,
+                        "_score": score
+                    })
+                time.sleep(0.15)
+        prog.empty()
+        if not picks:
+            st.warning("条件に合致する狙い目レースが見つかりませんでした（開催時間前・直前情報未公開の可能性もあります）。")
+        else:
+            res_picks = pd.DataFrame(picks).sort_values("_score", ascending=False).drop(columns=["_score"]).reset_index(drop=True)
+            st.session_state["scan_picks"] = res_picks
+            st.session_state["scan_is_ml"] = (m1 is not None)
+
+    if "scan_picks" in st.session_state:
+        st.success(f"🎯 合計 {len(st.session_state['scan_picks'])} レースの狙い目を抽出しました（エンジン: {'LightGBM稼働中' if st.session_state.get('scan_is_ml') else '統計ハイブリッド'}）")
+        st.dataframe(st.session_state["scan_picks"], use_container_width=True, hide_index=True)
+
+# --- タブ1: 個別レース予想＆自動保存 ---
+with tabs[1]:
     c1, c2, c3 = st.columns([2, 2, 1])
     with c1:
         hd_in = st.text_input("開催日 (YYYYMMDD)", value=datetime.now(JST).strftime("%Y%m%d"))
@@ -312,7 +375,8 @@ with tabs[0]:
                 st.error("レースデータが取得できませんでした。")
             else:
                 saved = save_sheet_df("features", df_race, key_cols=["date", "jcd", "rno", "waku"])
-                df_pred, is_ml = predict_probabilities(df_race, load_sheet_df("train"))
+                m1, m3 = train_models(load_sheet_df("train"))
+                df_pred, is_ml = predict_with_models(df_race, m1, m3)
                 st.session_state["last_pred"] = df_pred
                 st.session_state["last_meta"] = f"{hd_in} {sel_v} {rno_in}R"
                 st.session_state["is_ml"] = is_ml
@@ -331,8 +395,9 @@ with tabs[0]:
         st.subheader("🎫 推奨3連単フォーメーション（上位12点）")
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
-with tabs[1]:
-    st.markdown("実行中は**画面スリープを自動防止**し、すでに取得済みのレースは**自動スキップ**して続きから保存します。")
+# --- タブ2: 過去一括学習 ---
+with tabs[2]:
+    st.markdown("実行中は**画面スリープを自動防止**し、取得済みレースは**自動スキップ**します。")
     now_jst = datetime.now(JST).date()
     d1, d2 = st.columns(2)
     with d1:
@@ -354,10 +419,9 @@ with tabs[1]:
             if not existing_t.empty and all(c in existing_t.columns for c in ["date", "jcd", "rno"]):
                 for _, er in existing_t[["date", "jcd", "rno"]].drop_duplicates().iterrows():
                     done_keys.add((str(er["date"]), str(er["jcd"]).zfill(2), int(er["rno"])))
-
             date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range((end_dt - start_dt).days + 1)]
             total_steps = len(date_list) * 12
-            prog = st.progress(0, text="一括取得を開始します（画面スリープ防止ON）...")
+            prog = st.progress(0, text="一括取得を開始します...")
             step_cnt, total_saved_rows, skip_cnt = 0, 0, 0
             for hd_str in date_list:
                 f_day, t_day = [], []
@@ -365,7 +429,7 @@ with tabs[1]:
                     step_cnt += 1
                     if (hd_str, bulk_jcd, r) in done_keys:
                         skip_cnt += 1
-                        prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R は保存済のためスキップ ({step_cnt}/{total_steps})")
+                        prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R は保存済スキップ ({step_cnt}/{total_steps})")
                         continue
                     prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R を取得中... ({step_cnt}/{total_steps})")
                     df_r = get_race_data(bulk_jcd, r, hd_str)
@@ -385,11 +449,12 @@ with tabs[1]:
                         total_saved_rows += len(all_t_day)
             prog.empty()
             if total_saved_rows == 0 and skip_cnt == 0:
-                st.warning("指定期間に対象場の開催データが見つかりませんでした。別の開催場または日程をお試しください。")
+                st.warning("指定期間に対象場の開催データが見つかりませんでした。")
             else:
                 st.success(f"🎉 新規 {total_saved_rows} 行を保存しました（保存済スキップ: {skip_cnt}R）！")
 
-with tabs[2]:
+# --- タブ3: 結果回収 ---
+with tabs[3]:
     c1, c2 = st.columns(2)
     with c1:
         res_hd = st.text_input("結果回収する開催日", value=datetime.now(JST).strftime("%Y%m%d"), key="res_hd")
@@ -423,7 +488,8 @@ with tabs[2]:
                         if save_sheet_df("train", nt, key_cols=["date", "jcd", "rno", "waku"]):
                             st.success(f"🎉 {len(nt)} 行を `train` シートに保存しました！")
 
-with tabs[3]:
+# --- タブ4: 蓄積確認 ---
+with tabs[4]:
     if st.button("🔄 最新件数を再読込", use_container_width=True):
         st.rerun()
     df_f, df_t = load_sheet_df("features"), load_sheet_df("train")
