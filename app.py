@@ -311,38 +311,51 @@ with tabs[0]:
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
 with tabs[1]:
-    st.markdown("開催済みの過去日（1日12R＝72行）を一括取得し、`features` と `train` へ一気に保存して **LightGBMモデルを即稼働** させます。")
-    b1, b2 = st.columns(2)
-    with b1:
-        yest_str = (datetime.now(JST) - timedelta(days=1)).strftime("%Y%m%d")
-        bulk_hd = st.text_input("過去開催日 (YYYYMMDD)", value=yest_str, key="bulk_hd")
-    with b2:
-        bulk_v = st.selectbox("競艇場", [f"{k}:{v}" for k, v in VENUE_CODES.items()], index=3, key="bulk_v")
-        bulk_jcd = bulk_v.split(":")[0]
-    if st.button("🚀 1日分（1R〜12R）を一括取得してAIに学習させる", type="primary", use_container_width=True):
-        prog = st.progress(0, text="1R〜12Rのデータと着順を収集中...")
-        feat_list, train_list = [], []
-        for r in range(1, 13):
-            prog.progress(int(r / 12 * 100), text=f"{bulk_v} {r}R を取得中...")
-            df_r = get_race_data(bulk_jcd, r, bulk_hd)
-            if not df_r.empty:
-                feat_list.append(df_r)
-                ranks = get_race_result(bulk_jcd, r, bulk_hd)
-                if ranks:
-                    df_t = df_r.copy()
-                    df_t["rank"] = df_t["waku"].astype(int).map(ranks)
-                    train_list.append(df_t.dropna(subset=["rank"]))
-            time.sleep(0.4)
-        prog.empty()
-        if not train_list:
-            st.error("指定日のレース結果が取得できませんでした（開催がない日か、未来の日付です）。")
+    st.markdown("指定した日付範囲（最大7日間）の過去レース（1日12R）を一括取得し、日ごとに自動保存して **LightGBMモデル** を強化します。")
+    now_jst = datetime.now(JST).date()
+    d1, d2 = st.columns(2)
+    with d1:
+        start_dt = st.date_input("開始日", value=now_jst - timedelta(days=3), max_value=now_jst - timedelta(days=1), key="bulk_s")
+    with d2:
+        end_dt = st.date_input("終了日", value=now_jst - timedelta(days=1), max_value=now_jst - timedelta(days=1), key="bulk_e")
+    bulk_v = st.selectbox("対象競艇場", [f"{k}:{v}" for k, v in VENUE_CODES.items()], index=3, key="bulk_v")
+    bulk_jcd = bulk_v.split(":")[0]
+
+    if st.button("🚀 指定期間の過去レースを一括取得してAIに学習させる", type="primary", use_container_width=True):
+        if start_dt > end_dt:
+            st.error("開始日は終了日以前の日付を指定してください。")
+        elif (end_dt - start_dt).days >= 7:
+            st.error("タイムアウト防止のため、1回あたりの指定は最大7日間（1週間分）までにしてください。")
         else:
-            all_f = pd.concat(feat_list, ignore_index=True)
-            all_t = pd.concat(train_list, ignore_index=True)
-            ok1 = save_sheet_df("features", all_f, key_cols=["date", "jcd", "rno", "waku"])
-            ok2 = save_sheet_df("train", all_t, key_cols=["date", "jcd", "rno", "waku"])
-            if ok1 and ok2:
-                st.success(f"🎉 {bulk_hd} {bulk_v} の {len(all_t)} 行（{len(train_list)}レース分）を学習DBに保存しました！LightGBMモデルが稼働します。")
+            date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range((end_dt - start_dt).days + 1)]
+            total_steps = len(date_list) * 12
+            prog = st.progress(0, text="一括取得を開始します...")
+            step_cnt, total_saved_rows = 0, 0
+            for hd_str in date_list:
+                f_day, t_day = [], []
+                for r in range(1, 13):
+                    step_cnt += 1
+                    prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {bulk_v} {r}R を取得中... ({step_cnt}/{total_steps})")
+                    df_r = get_race_data(bulk_jcd, r, hd_str)
+                    if not df_r.empty:
+                        f_day.append(df_r)
+                        ranks = get_race_result(bulk_jcd, r, hd_str)
+                        if ranks:
+                            df_t = df_r.copy()
+                            df_t["rank"] = df_t["waku"].astype(int).map(ranks)
+                            t_day.append(df_t.dropna(subset=["rank"]))
+                    time.sleep(0.35)
+                if f_day:
+                    save_sheet_df("features", pd.concat(f_day, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"])
+                if t_day:
+                    all_t_day = pd.concat(t_day, ignore_index=True)
+                    if save_sheet_df("train", all_t_day, key_cols=["date", "jcd", "rno", "waku"]):
+                        total_saved_rows += len(all_t_day)
+            prog.empty()
+            if total_saved_rows == 0:
+                st.warning("指定期間に対象場の開催データが見つかりませんでした。別の開催場または日程をお試しください。")
+            else:
+                st.success(f"🎉 合計 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を学習DBに保存しました！LightGBMモデルが稼働します。")
 
 with tabs[2]:
     c1, c2 = st.columns(2)
