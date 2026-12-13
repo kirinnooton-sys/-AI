@@ -461,4 +461,33 @@ with tabs[1]:
                 else:
                     merged_list = []
                     for rno_val, grp in target.groupby("rno"):
-                        ranks = get_race_result(res_jcd, int(
+                        ranks = get_race_result(res_jcd, int(rno_val), res_hd)
+                        if ranks:
+                            grp = grp.copy()
+                            grp["rank"] = grp["waku"].astype(int).map(ranks)
+                            merged_list.append(grp.dropna(subset=["rank"]))
+                        time.sleep(0.3)
+
+                    if not merged_list:
+                        st.error("確定したレース結果がまだ公開されていないか、取得できませんでした。")
+                    else:
+                        new_train = pd.concat(merged_list, ignore_index=True)
+                        ok = save_sheet_df("train", new_train, key_cols=["date", "jcd", "rno", "waku"])
+                        if ok:
+                            st.success(f"🎉 {len(new_train)} 行（{len(merged_list)}レース分）の学習データを `train` シートに保存しました！")
+
+# --- タブ3：蓄積データ確認 ---
+with tabs[2]:
+    if st.button("🔄 スプレッドシートの最新件数を再読込", use_container_width=True):
+        st.rerun()
+
+    df_f = load_sheet_df("features")
+    df_t = load_sheet_df("train")
+
+    m1, m2 = st.columns(2)
+    m1.metric("features（取得済特徴量）", f"{len(df_f)} 行")
+    m2.metric("train（着順付学習データ）", f"{len(df_t)} 行")
+
+    if not df_t.empty:
+        st.subheader("最新の学習データ（直近12行）")
+        st.dataframe(df_t.tail(12), use_container_width=True, hide_index=True)
