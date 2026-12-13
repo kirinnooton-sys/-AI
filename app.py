@@ -113,17 +113,25 @@ VENUE_FEATURES = {
     "24": {"water": 1, "in1": 0.64, "sashi": 0.17, "makuri": 0.11, "out_ren": 0.10, "swing": 0, "straight": 1},
 }
 
-HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"}
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+}
 
-def fetch_soup(url):
+def fetch_soup_diag(url):
     try:
         res = requests.get(url, headers=HEADERS, timeout=10)
         if res.status_code == 200:
-            res.encoding = res.apparent_encoding
-            return BeautifulSoup(res.text, "html.parser")
-    except Exception:
-        pass
-    return None
+            res.encoding = res.apparent_encoding or "utf-8"
+            return BeautifulSoup(res.text, "html.parser"), f"HTTP 200 (len={len(res.text)})"
+        return None, f"HTTP {res.status_code}"
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+def fetch_soup(url):
+    soup, _ = fetch_soup_diag(url)
+    return soup
 
 def parse_float(text, default=np.nan):
     if not text:
@@ -134,14 +142,13 @@ def parse_float(text, default=np.nan):
 def grade_to_num(g):
     return {"A1": 4, "A2": 3, "B1": 2, "B2": 1}.get(str(g).strip(), 2)
 
-def get_race_data(jcd, rno, hd):
+def get_race_data_diag(jcd, rno, hd):
     jcd_str = str(jcd).zfill(2)
-    soup_list = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/racelist?rno={rno}&jcd={jcd_str}&hd={hd}")
+    soup_list, diag = fetch_soup_diag(f"https://www.boatrace.jp/owpc/pc/race/racelist?rno={rno}&jcd={jcd_str}&hd={hd}")
     if not soup_list:
-        return pd.DataFrame()
+        return pd.DataFrame(), diag
 
     rows = []
-    # tbody.is-fs12 だけでなく全 tbody から選手枠ブロックを柔軟に検出
     candidate_tbodies = soup_list.select("div.table1 table tbody")
     for tb in candidate_tbodies:
         first_tr = tb.find("tr")
@@ -150,7 +157,7 @@ def get_race_data(jcd, rno, hd):
         tds = first_tr.find_all("td")
         if len(tds) < 8:
             continue
-        waku_txt = tds[0].get_text(strip=True)
+        waku_txt = tds[0].get_text(strip=True).translate(str.maketrans("１２３４５６", "123456"))
         if waku_txt not in ["1", "2", "3", "4", "5", "6"]:
             continue
         waku_num = int(waku_txt)
@@ -163,7 +170,6 @@ def get_race_data(jcd, rno, hd):
             continue
         m_gr = re.search(r"(A1|A2|B1|B2)", info)
         lines = [l.strip() for l in tds[2].stripped_strings if l.strip()]
-        # 選手名の抽出（4桁IDや級別・支部を除いた文字列）
         name_candidates = [l for l in lines if not re.search(r"^\d{4}|A1|A2|B1|B2|/|歳|kg", l)]
         name = name_candidates[0] if name_candidates else (lines[2] if len(lines) >= 3 else f"選手{waku_num}")
 
@@ -189,11 +195,9 @@ def get_race_data(jcd, rno, hd):
             break
 
     if len(rows) < 6:
-        return pd.DataFrame()
+        return pd.DataFrame(), f"{diag} / 枠抽出={len(rows)}艇"
 
     df = pd.DataFrame(rows).sort_values("waku").reset_index(drop=True)
-
-    # 直前情報（展示タイム・チルト・スタート展示）の取得
     soup_b = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd_str}&hd={hd}")
     if soup_b:
         for tb in soup_b.select("div.table1 table tbody"):
@@ -202,7 +206,7 @@ def get_race_data(jcd, rno, hd):
                 continue
             tds = tr.find_all("td")
             if len(tds) >= 6:
-                wk_t = tds[0].get_text(strip=True)
+                wk_t = tds[0].get_text(strip=True).translate(str.maketrans("１２３４５６", "123456"))
                 if wk_t in ["1", "2", "3", "4", "5", "6"]:
                     w = int(wk_t)
                     ex_val = parse_float(tds[4].get_text(strip=True))
@@ -211,7 +215,6 @@ def get_race_data(jcd, rno, hd):
                         df.loc[df["waku"] == w, "ex_time"] = ex_val
                         df.loc[df["waku"] == w, "tilt"] = tl_val
 
-        # スタート展示並び（table.is-w495 または スタート展示テーブル）
         st_trs = soup_b.select("table.is-w495 tbody tr")
         if not st_trs:
             for tbl in soup_b.select("div.table1 table"):
@@ -229,7 +232,11 @@ def get_race_data(jcd, rno, hd):
                     s = ms.group(1)
                     df.loc[df["waku"] == w, "st_ex"] = -float(s[1:]) if s.startswith("F") else float(s)
 
-    return add_interaction_features(df)
+    return add_interaction_features(df), f"{diag} / OK"
+
+def get_race_data(jcd, rno, hd):
+    df, _ = get_race_data_diag(jcd, rno, hd)
+    return df
 
 def add_interaction_features(df):
     df = df.copy()
@@ -266,11 +273,8 @@ def get_race_result(jcd, rno, hd):
             for tr in tbl.select("tbody tr")[:6]:
                 tds = tr.find_all("td")
                 if len(tds) >= 2:
-                    rk_txt = tds[0].get_text(strip=True)
-                    wk_txt = tds[1].get_text(strip=True)
-                    # 全角数字対応
-                    rk_norm = rk_txt.translate(str.maketrans("１２３４５６", "123456"))
-                    wk_norm = wk_txt.translate(str.maketrans("１２３４５６", "123456"))
+                    rk_norm = tds[0].get_text(strip=True).translate(str.maketrans("１２３４５６", "123456"))
+                    wk_norm = tds[1].get_text(strip=True).translate(str.maketrans("１２３４５６", "123456"))
                     if rk_norm.isdigit() and wk_norm.isdigit():
                         ranks[int(wk_norm)] = int(rk_norm)
             if len(ranks) >= 3:
@@ -346,7 +350,6 @@ st.caption(f"ステータス: **{db_status}** ｜ 保存先: `{SPREADSHEET_NAME}
 
 tabs = st.tabs(["🔥 狙い目抽出", "🎯 個別予想", "📚 過去一括学習", "🏁 結果回収", "📊 蓄積確認"])
 
-# --- タブ0: 本日の狙い目レース自動抽出 ---
 with tabs[0]:
     st.markdown("指定日の開催場・全レースを横断スキャンし、**「鉄板イン信頼レース」**と**「高配当・穴狙いレース」**を自動抽出します。")
     sc1, sc2 = st.columns([2, 2])
@@ -370,7 +373,7 @@ with tabs[0]:
                 df_r = df_1 if r == 1 else get_race_data(jcd, r, scan_hd)
                 if df_r.empty:
                     continue
-                df_p, is_ml = predict_with_models(df_r, m1, m3)
+                df_p, _ = predict_with_models(df_r, m1, m3)
                 p1_in = float(df_p.loc[df_p["waku"] == 1, "p1"].values[0])
                 top_row = df_p.sort_values("p1", ascending=False).iloc[0]
                 tks = generate_trifecta_tickets(df_p, top_n=6)
@@ -406,7 +409,6 @@ with tabs[0]:
         st.success(f"🎯 合計 {len(st.session_state['scan_picks'])} レースの狙い目を抽出しました（エンジン: {'LightGBM稼働中' if st.session_state.get('scan_is_ml') else '統計ハイブリッド'}）")
         st.dataframe(st.session_state["scan_picks"], use_container_width=True, hide_index=True)
 
-# --- タブ1: 個別レース予想＆自動保存 ---
 with tabs[1]:
     c1, c2, c3 = st.columns([2, 2, 1])
     with c1:
@@ -418,9 +420,9 @@ with tabs[1]:
         rno_in = st.number_input("R", min_value=1, max_value=12, value=1, step=1)
     if st.button("🔍 出走表・直前情報を取得してAI予想", type="primary", use_container_width=True):
         with st.spinner("データ取得＆自動保存中..."):
-            df_race = get_race_data(jcd_in, rno_in, hd_in)
+            df_race, diag_info = get_race_data_diag(jcd_in, rno_in, hd_in)
             if df_race.empty:
-                st.error("レースデータが取得できませんでした。")
+                st.error(f"レースデータが取得できませんでした。（通信状態: {diag_info}）")
             else:
                 saved = save_sheet_df("features", df_race, key_cols=["date", "jcd", "rno", "waku"])
                 m1, m3 = train_models(load_sheet_df("train"))
@@ -443,7 +445,6 @@ with tabs[1]:
         st.subheader("🎫 推奨3連単フォーメーション（上位12点）")
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
-# --- タブ2: 過去一括学習（全開催場自動検出対応） ---
 with tabs[2]:
     st.markdown("**「00:全開催場（自動検出）」**を選ぶと、その日に開催していた全競艇場を自動で探し出して一括学習します。")
     now_jst = datetime.now(JST).date()
@@ -474,6 +475,7 @@ with tabs[2]:
             total_steps = len(date_list) * len(target_jcds)
             prog = st.progress(0, text="開催場の確認と一括取得を開始します...")
             step_cnt, total_saved_rows, skip_cnt = 0, 0, 0
+            last_diag = ""
 
             for hd_str in date_list:
                 f_day, t_day = [], []
@@ -484,7 +486,7 @@ with tabs[2]:
 
                     df_1r = pd.DataFrame()
                     if (hd_str, jcd, 1) not in done_keys:
-                        df_1r = get_race_data(jcd, 1, hd_str)
+                        df_1r, last_diag = get_race_data_diag(jcd, 1, hd_str)
                         if df_1r.empty:
                             continue
 
@@ -511,11 +513,10 @@ with tabs[2]:
 
             prog.empty()
             if total_saved_rows == 0 and skip_cnt == 0:
-                st.warning("指定期間に開催データが見つかりませんでした。")
+                st.warning(f"指定期間に開催データが見つかりませんでした。（最終通信ログ: {last_diag}）")
             else:
                 st.success(f"🎉 新規 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を保存しました（保存済スキップ: {skip_cnt}R）！")
 
-# --- タブ3: 結果回収 ---
 with tabs[3]:
     c1, c2 = st.columns(2)
     with c1:
@@ -550,7 +551,6 @@ with tabs[3]:
                         if save_sheet_df("train", nt, key_cols=["date", "jcd", "rno", "waku"]):
                             st.success(f"🎉 {len(nt)} 行を `train` シートに保存しました！")
 
-# --- タブ4: 蓄積確認 ---
 with tabs[4]:
     if st.button("🔄 最新件数を再読込", use_container_width=True):
         st.rerun()
