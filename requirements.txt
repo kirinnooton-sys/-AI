@@ -5,3 +5,5 @@ pandas
 numpy
 lightgbm
 scikit-learn
+gspread
+google-auth
