@@ -31,34 +31,33 @@ JST = timezone(timedelta(hours=9))
 SPREADSHEET_NAME = "BOAT_AI_DB"
 
 # ==========================================
-# Google Sheets 接続・読み書き機能
+# Google Sheets 接続・読み書き機能（エラー診断付）
 # ==========================================
-@st.cache_resource
-def get_gsheet_client():
+def connect_spreadsheet():
     try:
-        if "gcp_service_account" not in st.secrets:
-            return None
+        if "gcp_service_account" in st.secrets:
+            creds_dict = dict(st.secrets["gcp_service_account"])
+        elif "private_key" in st.secrets:
+            creds_dict = dict(st.secrets)
+        else:
+            return None, "Secretsに [gcp_service_account] が保存されていません（Save押し忘れ確認）"
+
+        if "private_key" in creds_dict:
+            creds_dict["private_key"] = creds_dict["private_key"].replace("\\n", "\n")
+
         scopes = [
             "https://www.googleapis.com/auth/spreadsheets",
             "https://www.googleapis.com/auth/drive"
         ]
-        creds_dict = dict(st.secrets["gcp_service_account"])
         creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
-        return gspread.authorize(creds)
-    except Exception:
-        return None
-
-def get_spreadsheet():
-    client = get_gsheet_client()
-    if client is None:
-        return None
-    try:
-        return client.open(SPREADSHEET_NAME)
-    except Exception:
-        return None
+        client = gspread.authorize(creds)
+        sh = client.open(SPREADSHEET_NAME)
+        return sh, "OK"
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
 
 def load_sheet_df(tab_name):
-    sh = get_spreadsheet()
+    sh, _ = connect_spreadsheet()
     if sh is None:
         return pd.DataFrame()
     try:
@@ -69,8 +68,10 @@ def load_sheet_df(tab_name):
         return pd.DataFrame()
 
 def save_sheet_df(tab_name, new_df, key_cols=None):
-    sh = get_spreadsheet()
+    sh, msg = connect_spreadsheet()
     if sh is None or new_df.empty:
+        if sh is None:
+            st.error(f"DB未接続のため保存できません: {msg}")
         return False
     try:
         ws = sh.worksheet(tab_name)
@@ -222,7 +223,6 @@ def get_race_data(jcd, rno, hd):
 
     df = pd.DataFrame(rows)
 
-    # 直前情報（展示タイム・展示ST・進入コース）
     soup_before = fetch_soup(url_before)
     if soup_before:
         ex_tables = soup_before.select("div.table1 table")
@@ -234,7 +234,6 @@ def get_race_data(jcd, rno, hd):
                     df.loc[i, "ex_time"] = parse_float(tds[4].get_text(strip=True))
                     df.loc[i, "tilt"] = parse_float(tds[5].get_text(strip=True), 0.0)
 
-        # スタート展示コースとST
         st_rows = soup_before.select("table.is-w495 tbody tr")
         for course_i, tr in enumerate(st_rows[:6], start=1):
             txt = tr.get_text(" ", strip=True)
@@ -257,7 +256,6 @@ def add_interaction_features(df):
     for k, v in vf.items():
         df[f"v_{k}"] = v
 
-    # レース内相対値（展示タイム差・勝率差・モーター差）
     ex_valid = df["ex_time"].dropna()
     best_ex = ex_valid.min() if not ex_valid.empty else 6.80
     mean_ex = ex_valid.mean() if not ex_valid.empty else 6.85
@@ -271,7 +269,6 @@ def add_interaction_features(df):
     df["st_ex"] = df["st_ex"].fillna(0.15)
     df["st_diff_mean"] = df["st_ex"] - df["st_ex"].mean()
 
-    # 枠番×水面×展示の掛け合わせ特徴量
     df["is_in1"] = (df["course_ex"] == 1).astype(int)
     df["in1_trust_score"] = df["is_in1"] * df["v_in1"] * df["nat_win"]
     df["sashi_fit"] = ((df["course_ex"] == 2) | (df["course_ex"] == 4)).astype(int) * df["v_sashi"] * (1.0 / (df["ex_diff_best"] + 0.05))
@@ -343,7 +340,6 @@ def predict_probabilities(df_race, train_df):
             use_ml = True
 
     if not use_ml:
-        # 初期データ蓄積前のハイブリッド統計スコア（枠番基準＋展示＋勝率＋モーター）
         base_course = {1: 2.3, 2: 1.1, 3: 1.0, 4: 0.9, 5: 0.55, 6: 0.45}
         raw_s = []
         for _, r in df_race.iterrows():
@@ -387,8 +383,8 @@ def generate_trifecta_tickets(df_race, top_n=12):
 # ==========================================
 # メインUI
 # ==========================================
-sh_conn = get_spreadsheet()
-db_status = "☁️ SheetsDB接続済" if sh_conn is not None else "⚠️ SheetsDB未接続（Secrets確認）"
+sh_conn, conn_msg = connect_spreadsheet()
+db_status = "☁️ SheetsDB接続済" if sh_conn is not None else f"⚠️ SheetsDB未接続（{conn_msg}）"
 
 st.title("🚤 競艇AI予想ダッシュボード")
 st.caption(f"ステータス: **{db_status}** ｜ 保存先: `{SPREADSHEET_NAME}`")
@@ -403,7 +399,7 @@ with tabs[0]:
         hd_input = st.text_input("開催日 (YYYYMMDD)", value=today_str)
     with col2:
         venue_options = [f"{k}:{v}" for k, v in VENUE_CODES.items()]
-        selected_venue = st.selectbox("競艇場", venue_options, index=3)  # デフォルト: 04:平和島
+        selected_venue = st.selectbox("競艇場", venue_options, index=3)
         jcd_input = selected_venue.split(":")[0]
     with col3:
         rno_input = st.number_input("R", min_value=1, max_value=12, value=1, step=1)
@@ -414,7 +410,6 @@ with tabs[0]:
             if df_race.empty:
                 st.error("レースデータが取得できませんでした（開催日・場・Rを確認してください）。")
             else:
-                # 特徴量シートへ自動保存
                 saved_feat = save_sheet_df("features", df_race, key_cols=["date", "jcd", "rno", "waku"])
                 train_df = load_sheet_df("train")
                 df_pred, is_ml = predict_probabilities(df_race, train_df)
@@ -427,7 +422,7 @@ with tabs[0]:
     if "last_pred" in st.session_state:
         df_pred = st.session_state["last_pred"]
         st.subheader(f"📋 {st.session_state['last_meta']} 予想結果")
-        mode_txt = f"LightGBM学習モデル稼働中" if st.session_state.get("is_ml") else "統計ハイブリッドエンジン（学習データ60行以上でLightGBM自動切替）"
+        mode_txt = "LightGBM学習モデル稼働中" if st.session_state.get("is_ml") else "統計ハイブリッドエンジン（学習データ60行以上でLightGBM自動切替）"
         save_txt = "✅ `features` シートへ自動保存完了" if st.session_state.get("saved_feat") else "⚠️ DB未接続のため画面表示のみ"
         st.info(f"**エンジン:** {mode_txt} ｜ **DB保存:** {save_txt}")
 
@@ -466,33 +461,4 @@ with tabs[1]:
                 else:
                     merged_list = []
                     for rno_val, grp in target.groupby("rno"):
-                        ranks = get_race_result(res_jcd, int(rno_val), res_hd)
-                        if ranks:
-                            grp = grp.copy()
-                            grp["rank"] = grp["waku"].astype(int).map(ranks)
-                            merged_list.append(grp.dropna(subset=["rank"]))
-                        time.sleep(0.3)
-
-                    if not merged_list:
-                        st.error("確定したレース結果がまだ公開されていないか、取得できませんでした。")
-                    else:
-                        new_train = pd.concat(merged_list, ignore_index=True)
-                        ok = save_sheet_df("train", new_train, key_cols=["date", "jcd", "rno", "waku"])
-                        if ok:
-                            st.success(f"🎉 {len(new_train)} 行（{len(merged_list)}レース分）の学習データを `train` シートに保存しました！")
-
-# --- タブ3：蓄積データ確認 ---
-with tabs[2]:
-    if st.button("🔄 スプレッドシートの最新件数を再読込", use_container_width=True):
-        st.rerun()
-
-    df_f = load_sheet_df("features")
-    df_t = load_sheet_df("train")
-
-    m1, m2 = st.columns(2)
-    m1.metric("features（取得済特徴量）", f"{len(df_f)} 行")
-    m2.metric("train（着順付学習データ）", f"{len(df_t)} 行")
-
-    if not df_t.empty:
-        st.subheader("最新の学習データ（直近12行）")
-        st.dataframe(df_t.tail(12), use_container_width=True, hide_index=True)
+                        ranks = get_race_result(res_jcd, int(
