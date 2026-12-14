@@ -7,3 +7,4 @@ lightgbm
 scikit-learn
 gspread
 google-auth
+curl_cffi
