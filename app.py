@@ -1,4 +1,5 @@
 import time, re, itertools
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 import streamlit as st
 import streamlit.components.v1 as components
@@ -54,6 +55,10 @@ def load_sheet_df(tab_name):
     except Exception:
         return pd.DataFrame()
 
+@st.cache_data(ttl=300, show_spinner=False)
+def load_cached_train_df(_cache_bust=0):
+    return load_sheet_df("train")
+
 def save_sheet_df(tab_name, new_df, key_cols=None):
     sh, msg = connect_spreadsheet()
     if sh is None or new_df.empty:
@@ -74,6 +79,7 @@ def save_sheet_df(tab_name, new_df, key_cols=None):
         combined = combined.fillna("")
         ws.clear()
         ws.update([combined.columns.values.tolist()] + combined.values.tolist())
+        load_cached_train_df.clear()
         return True
     except Exception as e:
         st.error(f"保存エラー ({tab_name}): {e}")
@@ -121,7 +127,7 @@ HEADERS = {
 
 def fetch_soup_diag(url):
     try:
-        res = requests.get(url, headers=HEADERS, timeout=10)
+        res = requests.get(url, headers=HEADERS, timeout=7)
         if res.status_code == 200:
             res.encoding = res.apparent_encoding or "utf-8"
             return BeautifulSoup(res.text, "html.parser"), f"HTTP 200 (len={len(res.text)})"
@@ -142,15 +148,14 @@ def parse_float(text, default=np.nan):
 def grade_to_num(g):
     return {"A1": 4, "A2": 3, "B1": 2, "B2": 1}.get(str(g).strip(), 2)
 
-def get_race_data_diag(jcd, rno, hd):
+def get_race_data_diag(jcd, rno, hd, fetch_before=True):
     jcd_str = str(jcd).zfill(2)
     soup_list, diag = fetch_soup_diag(f"https://www.boatrace.jp/owpc/pc/race/racelist?rno={rno}&jcd={jcd_str}&hd={hd}")
     if not soup_list:
         return pd.DataFrame(), diag
 
     rows = []
-    candidate_tbodies = soup_list.select("div.table1 table tbody")
-    for tb in candidate_tbodies:
+    for tb in soup_list.select("div.table1 table tbody"):
         first_tr = tb.find("tr")
         if not first_tr:
             continue
@@ -198,44 +203,45 @@ def get_race_data_diag(jcd, rno, hd):
         return pd.DataFrame(), f"{diag} / 枠抽出={len(rows)}艇"
 
     df = pd.DataFrame(rows).sort_values("waku").reset_index(drop=True)
-    soup_b = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd_str}&hd={hd}")
-    if soup_b:
-        for tb in soup_b.select("div.table1 table tbody"):
-            tr = tb.find("tr")
-            if not tr:
-                continue
-            tds = tr.find_all("td")
-            if len(tds) >= 6:
-                wk_t = tds[0].get_text(strip=True).translate(str.maketrans("１２３４５６", "123456"))
-                if wk_t in ["1", "2", "3", "4", "5", "6"]:
-                    w = int(wk_t)
-                    ex_val = parse_float(tds[4].get_text(strip=True))
-                    tl_val = parse_float(tds[5].get_text(strip=True), 0.0)
-                    if not np.isnan(ex_val) and 6.0 <= ex_val <= 7.8:
-                        df.loc[df["waku"] == w, "ex_time"] = ex_val
-                        df.loc[df["waku"] == w, "tilt"] = tl_val
+    if fetch_before:
+        soup_b = fetch_soup(f"https://www.boatrace.jp/owpc/pc/race/beforeinfo?rno={rno}&jcd={jcd_str}&hd={hd}")
+        if soup_b:
+            for tb in soup_b.select("div.table1 table tbody"):
+                tr = tb.find("tr")
+                if not tr:
+                    continue
+                tds = tr.find_all("td")
+                if len(tds) >= 6:
+                    wk_t = tds[0].get_text(strip=True).translate(str.maketrans("１２３４５６", "123456"))
+                    if wk_t in ["1", "2", "3", "4", "5", "6"]:
+                        w = int(wk_t)
+                        ex_val = parse_float(tds[4].get_text(strip=True))
+                        tl_val = parse_float(tds[5].get_text(strip=True), 0.0)
+                        if not np.isnan(ex_val) and 6.0 <= ex_val <= 7.8:
+                            df.loc[df["waku"] == w, "ex_time"] = ex_val
+                            df.loc[df["waku"] == w, "tilt"] = tl_val
 
-        st_trs = soup_b.select("table.is-w495 tbody tr")
-        if not st_trs:
-            for tbl in soup_b.select("div.table1 table"):
-                if "スタート展示" in tbl.get_text():
-                    st_trs = tbl.select("tbody tr")
-                    break
-        for ci, tr in enumerate(st_trs[:6], start=1):
-            txt = tr.get_text(" ", strip=True)
-            mw = re.search(r"([1-6])", txt)
-            ms = re.search(r"(F?\.\d{2})", txt)
-            if mw:
-                w = int(mw.group(1))
-                df.loc[df["waku"] == w, "course_ex"] = ci
-                if ms:
-                    s = ms.group(1)
-                    df.loc[df["waku"] == w, "st_ex"] = -float(s[1:]) if s.startswith("F") else float(s)
+            st_trs = soup_b.select("table.is-w495 tbody tr")
+            if not st_trs:
+                for tbl in soup_b.select("div.table1 table"):
+                    if "スタート展示" in tbl.get_text():
+                        st_trs = tbl.select("tbody tr")
+                        break
+            for ci, tr in enumerate(st_trs[:6], start=1):
+                txt = tr.get_text(" ", strip=True)
+                mw = re.search(r"([1-6])", txt)
+                ms = re.search(r"(F?\.\d{2})", txt)
+                if mw:
+                    w = int(mw.group(1))
+                    df.loc[df["waku"] == w, "course_ex"] = ci
+                    if ms:
+                        s = ms.group(1)
+                        df.loc[df["waku"] == w, "st_ex"] = -float(s[1:]) if s.startswith("F") else float(s)
 
     return add_interaction_features(df), f"{diag} / OK"
 
-def get_race_data(jcd, rno, hd):
-    df, _ = get_race_data_diag(jcd, rno, hd)
+def get_race_data(jcd, rno, hd, fetch_before=True):
+    df, _ = get_race_data_diag(jcd, rno, hd, fetch_before=fetch_before)
     return df
 
 def add_interaction_features(df):
@@ -289,10 +295,12 @@ FEATURE_COLS = [
     "in1_trust_score", "sashi_fit", "makuri_fit", "out_fit", "power_index"
 ]
 
-def train_models(train_df):
-    if train_df.empty or "rank" not in train_df.columns or len(train_df) < 60:
+@st.cache_resource(show_spinner=False)
+def get_cached_lgbm_models(train_sig):
+    df_t = load_cached_train_df(0)
+    if df_t.empty or "rank" not in df_t.columns or len(df_t) < 60:
         return None, None
-    vt = train_df.dropna(subset=["rank"]).copy()
+    vt = df_t.dropna(subset=["rank"]).copy()
     vt["rank"] = pd.to_numeric(vt["rank"], errors="coerce")
     vt = vt.dropna(subset=["rank"])
     if len(vt) < 60:
@@ -306,6 +314,10 @@ def train_models(train_df):
     m1.fit(vt[FEATURE_COLS], (vt["rank"] == 1).astype(int))
     m3.fit(vt[FEATURE_COLS], (vt["rank"] <= 3).astype(int))
     return m1, m3
+
+def train_models(train_df):
+    sig = f"{len(train_df)}_{hash(str(train_df.tail(5).values.tolist()))}" if not train_df.empty else "empty"
+    return get_cached_lgbm_models(sig)
 
 def predict_with_models(df_race, m1, m3):
     df_race = df_race.copy()
@@ -342,6 +354,33 @@ def generate_trifecta_tickets(df_race, top_n=12):
         tickets.append({"買い目": f"{a}-{b}-{c}", "的中確率(%)": round(pc * 100, 2), "適正オッズ目安": round(1.0 / max(pc, 1e-4), 1), "_p": pc})
     return pd.DataFrame(tickets).sort_values("_p", ascending=False).head(top_n).drop(columns=["_p"]).reset_index(drop=True)
 
+def evaluate_pick_race(df_r, m1, m3):
+    df_p, _ = predict_with_models(df_r, m1, m3)
+    p1_in = float(df_p.loc[df_p["waku"] == 1, "p1"].values[0])
+    top_row = df_p.sort_values("p1", ascending=False).iloc[0]
+    tks = generate_trifecta_tickets(df_p, top_n=6)
+    top_combos = " / ".join(tks["買い目"].tolist())
+    tag, score = None, 0.0
+    if p1_in >= 0.62 and int(top_row["waku"]) == 1:
+        tag = "🛡️ 鉄板イン信頼◎"
+        score = p1_in * 100
+    elif p1_in <= 0.34 and float(top_row["p1"]) >= 0.24 and int(top_row["waku"]) != 1:
+        tag = f"💣 穴狙い({int(top_row['waku'])}号艇軸)"
+        score = (1.0 - p1_in) * 50 + float(top_row["p1"]) * 100
+    if not tag:
+        return None
+    jcd_s = str(df_r["jcd"].iloc[0]).zfill(2)
+    r_num = int(df_r["rno"].iloc[0])
+    return {
+        "タイプ": tag,
+        "場・R": f"{jcd_s}:{VENUE_CODES.get(jcd_s, '')} {r_num}R",
+        "本命軸": f"{int(top_row['waku'])}枠 {top_row['name']}",
+        "1枠1着率": f"{round(p1_in*100, 1)}%",
+        "軸1着率": f"{round(float(top_row['p1'])*100, 1)}%",
+        "推奨3連単(上位6点)": top_combos,
+        "_score": score
+    }
+
 sh_conn, conn_msg = connect_spreadsheet()
 db_status = "☁️ SheetsDB接続済" if sh_conn is not None else f"⚠️ SheetsDB未接続（{conn_msg}）"
 
@@ -351,62 +390,68 @@ st.caption(f"ステータス: **{db_status}** ｜ 保存先: `{SPREADSHEET_NAME}
 tabs = st.tabs(["🔥 狙い目抽出", "🎯 個別予想", "📚 過去一括学習", "🏁 結果回収", "📊 蓄積確認"])
 
 with tabs[0]:
-    st.markdown("指定日の開催場・全レースを横断スキャンし、**「鉄板イン信頼レース」**と**「高配当・穴狙いレース」**を自動抽出します。")
-    sc1, sc2 = st.columns([2, 2])
+    st.markdown("並列スキャンで高速に開催場・レースを走査し、**「鉄板イン信頼レース」**と**「高配当・穴狙いレース」**を抽出します。")
+    sc1, sc2, sc3 = st.columns([2, 2, 1])
     with sc1:
         scan_hd = st.text_input("スキャン開催日 (YYYYMMDD)", value=datetime.now(JST).strftime("%Y%m%d"), key="scan_hd")
     with sc2:
-        scan_mode = st.selectbox("対象場範囲", ["全24場スキャン", "勝負5場のみ（戸田・江戸川・平和島・住之江・大村）"])
+        scan_mode = st.selectbox("対象場範囲", ["勝負5場（戸田・江戸川・平和島・住之江・大村）", "全24場スキャン"])
+    with sc3:
+        fast_mode = st.checkbox("超高速(直前省略)", value=False, help="直前展示の取得を省いてさらに高速化します")
 
-    if st.button("🔥 本日の狙い目レースを全場スキャンして抽出", type="primary", use_container_width=True):
+    if st.button("🔥 狙い目レースを高速スキャンして抽出", type="primary", use_container_width=True):
+        t0 = time.time()
         keep_screen_awake()
-        target_jcds = list(VENUE_CODES.keys()) if scan_mode == "全24場スキャン" else ["02", "03", "04", "12", "24"]
-        m1, m3 = train_models(load_sheet_df("train"))
-        prog = st.progress(0, text="開催場とレースデータをスキャン中...")
-        picks = []
-        for idx_v, jcd in enumerate(target_jcds, start=1):
-            prog.progress(int(idx_v / len(target_jcds) * 100), text=f"{jcd}:{VENUE_CODES[jcd]} を確認中... ({idx_v}/{len(target_jcds)}場)")
-            df_1 = get_race_data(jcd, 1, scan_hd)
-            if df_1.empty:
-                continue
-            for r in range(1, 13):
-                df_r = df_1 if r == 1 else get_race_data(jcd, r, scan_hd)
-                if df_r.empty:
-                    continue
-                df_p, _ = predict_with_models(df_r, m1, m3)
-                p1_in = float(df_p.loc[df_p["waku"] == 1, "p1"].values[0])
-                top_row = df_p.sort_values("p1", ascending=False).iloc[0]
-                tks = generate_trifecta_tickets(df_p, top_n=6)
-                top_combos = " / ".join(tks["買い目"].tolist())
-                tag = None
-                score = 0.0
-                if p1_in >= 0.62 and int(top_row["waku"]) == 1:
-                    tag = "🛡️ 鉄板イン信頼◎"
-                    score = p1_in * 100
-                elif p1_in <= 0.34 and float(top_row["p1"]) >= 0.24 and int(top_row["waku"]) != 1:
-                    tag = f"💣 穴狙い({int(top_row['waku'])}号艇軸)"
-                    score = (1.0 - p1_in) * 50 + float(top_row["p1"]) * 100
-                if tag:
-                    picks.append({
-                        "タイプ": tag,
-                        "場・R": f"{jcd}:{VENUE_CODES[jcd]} {r}R",
-                        "本命軸": f"{int(top_row['waku'])}枠 {top_row['name']}",
-                        "1枠1着率": f"{round(p1_in*100, 1)}%",
-                        "軸1着率": f"{round(float(top_row['p1'])*100, 1)}%",
-                        "推奨3連単(上位6点)": top_combos,
-                        "_score": score
-                    })
-                time.sleep(0.15)
-        prog.empty()
-        if not picks:
-            st.warning("条件に合致する狙い目レースが見つかりませんでした。")
+        target_jcds = ["02", "03", "04", "12", "24"] if scan_mode.startswith("勝負5場") else list(VENUE_CODES.keys())
+        m1, m3 = train_models(load_cached_train_df(0))
+
+        with st.spinner("開催場を確認中..."):
+            active_1r = {}
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = {ex.submit(get_race_data, jcd, 1, scan_hd, not fast_mode): jcd for jcd in target_jcds}
+                for fut in as_completed(futs):
+                    jcd = futs[fut]
+                    df1 = fut.result()
+                    if df1 is not None and not df1.empty:
+                        active_1r[jcd] = df1
+
+        if not active_1r:
+            st.warning("指定日に開催中のレースデータが見つかりませんでした。")
         else:
-            res_picks = pd.DataFrame(picks).sort_values("_score", ascending=False).drop(columns=["_score"]).reset_index(drop=True)
-            st.session_state["scan_picks"] = res_picks
-            st.session_state["scan_is_ml"] = (m1 is not None)
+            picks = []
+            for jcd, df1 in active_1r.items():
+                p1_res = evaluate_pick_race(df1, m1, m3)
+                if p1_res:
+                    picks.append(p1_res)
+
+            race_tasks = [(jcd, r) for jcd in active_1r for r in range(2, 13)]
+            prog = st.progress(0, text=f"開催 {len(active_1r)} 場の2R〜12Rを並列スキャン中...")
+            done_cnt = 0
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                futs = {ex.submit(get_race_data, jcd, r, scan_hd, not fast_mode): (jcd, r) for jcd, r in race_tasks}
+                for fut in as_completed(futs):
+                    done_cnt += 1
+                    if done_cnt % 6 == 0 or done_cnt == len(race_tasks):
+                        prog.progress(int(done_cnt / len(race_tasks) * 100), text=f"並列解析中... ({done_cnt}/{len(race_tasks)}R)")
+                    df_r = fut.result()
+                    if df_r is not None and not df_r.empty:
+                        res_item = evaluate_pick_race(df_r, m1, m3)
+                        if res_item:
+                            picks.append(res_item)
+            prog.empty()
+            elapsed = round(time.time() - t0, 1)
+
+            if not picks:
+                st.warning(f"スキャン完了（{elapsed}秒）しましたが、条件に合致する狙い目レースはありませんでした。")
+            else:
+                res_picks = pd.DataFrame(picks).sort_values("_score", ascending=False).drop(columns=["_score"]).reset_index(drop=True)
+                st.session_state["scan_picks"] = res_picks
+                st.session_state["scan_is_ml"] = (m1 is not None)
+                st.session_state["scan_elapsed"] = elapsed
 
     if "scan_picks" in st.session_state:
-        st.success(f"🎯 合計 {len(st.session_state['scan_picks'])} レースの狙い目を抽出しました（エンジン: {'LightGBM稼働中' if st.session_state.get('scan_is_ml') else '統計ハイブリッド'}）")
+        el = st.session_state.get("scan_elapsed", "")
+        st.success(f"🎯 {len(st.session_state['scan_picks'])} レース抽出（{el}秒 / {'LightGBM稼働中' if st.session_state.get('scan_is_ml') else '統計ハイブリッド'}）")
         st.dataframe(st.session_state["scan_picks"], use_container_width=True, hide_index=True)
 
 with tabs[1]:
@@ -420,12 +465,12 @@ with tabs[1]:
         rno_in = st.number_input("R", min_value=1, max_value=12, value=1, step=1)
     if st.button("🔍 出走表・直前情報を取得してAI予想", type="primary", use_container_width=True):
         with st.spinner("データ取得＆自動保存中..."):
-            df_race, diag_info = get_race_data_diag(jcd_in, rno_in, hd_in)
+            df_race, diag_info = get_race_data_diag(jcd_in, rno_in, hd_in, fetch_before=True)
             if df_race.empty:
                 st.error(f"レースデータが取得できませんでした。（通信状態: {diag_info}）")
             else:
                 saved = save_sheet_df("features", df_race, key_cols=["date", "jcd", "rno", "waku"])
-                m1, m3 = train_models(load_sheet_df("train"))
+                m1, m3 = train_models(load_cached_train_df(0))
                 df_pred, is_ml = predict_with_models(df_race, m1, m3)
                 st.session_state["last_pred"] = df_pred
                 st.session_state["last_meta"] = f"{hd_in} {sel_v} {rno_in}R"
@@ -464,7 +509,7 @@ with tabs[2]:
             st.error("1回あたりの指定は最大7日間（1週間分）までにしてください。")
         else:
             keep_screen_awake()
-            existing_t = load_sheet_df("train")
+            existing_t = load_cached_train_df(0)
             done_keys = set()
             if not existing_t.empty and all(c in existing_t.columns for c in ["date", "jcd", "rno"]):
                 for _, er in existing_t[["date", "jcd", "rno"]].drop_duplicates().iterrows():
@@ -486,7 +531,7 @@ with tabs[2]:
 
                     df_1r = pd.DataFrame()
                     if (hd_str, jcd, 1) not in done_keys:
-                        df_1r, last_diag = get_race_data_diag(jcd, 1, hd_str)
+                        df_1r, last_diag = get_race_data_diag(jcd, 1, hd_str, fetch_before=True)
                         if df_1r.empty:
                             continue
 
@@ -494,7 +539,7 @@ with tabs[2]:
                         if (hd_str, jcd, r) in done_keys:
                             skip_cnt += 1
                             continue
-                        df_r = get_race_data(jcd, r, hd_str) if r > 1 else df_1r
+                        df_r = get_race_data(jcd, r, hd_str, fetch_before=True) if r > 1 else df_1r
                         if not df_r.empty:
                             f_day.append(df_r)
                             ranks = get_race_result(jcd, r, hd_str)
@@ -502,7 +547,7 @@ with tabs[2]:
                                 df_t = df_r.copy()
                                 df_t["rank"] = df_t["waku"].astype(int).map(ranks)
                                 t_day.append(df_t.dropna(subset=["rank"]))
-                        time.sleep(0.2)
+                        time.sleep(0.15)
 
                 if f_day:
                     save_sheet_df("features", pd.concat(f_day, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"])
@@ -543,7 +588,7 @@ with tabs[3]:
                             g = grp.copy()
                             g["rank"] = g["waku"].astype(int).map(ranks)
                             mlist.append(g.dropna(subset=["rank"]))
-                        time.sleep(0.3)
+                        time.sleep(0.2)
                     if not mlist:
                         st.error("確定結果が取得できませんでした。")
                     else:
@@ -553,8 +598,9 @@ with tabs[3]:
 
 with tabs[4]:
     if st.button("🔄 最新件数を再読込", use_container_width=True):
+        load_cached_train_df.clear()
         st.rerun()
-    df_f, df_t = load_sheet_df("features"), load_sheet_df("train")
+    df_f, df_t = load_sheet_df("features"), load_cached_train_df(0)
     m1, m2 = st.columns(2)
     m1.metric("features（取得済特徴量）", f"{len(df_f)} 行")
     m2.metric("train（着順付学習データ）", f"{len(df_t)} 行")
