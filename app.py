@@ -21,6 +21,7 @@ except Exception:
 st.set_page_config(page_title="競艇AI予想ダッシュボード", page_icon="🚤", layout="wide", initial_sidebar_state="collapsed")
 JST = timezone(timedelta(hours=9))
 SPREADSHEET_NAME = "BOAT_AI_DB"
+MAX_BULK_DAYS = 31
 
 def keep_screen_awake():
     components.html(
@@ -391,8 +392,8 @@ def evaluate_pick_race(df_r, m1, m3):
     df_p, _ = predict_with_models(df_r, m1, m3)
     p1_in = float(df_p.loc[df_p["waku"] == 1, "p1"].values[0])
     top_row = df_p.sort_values("p1", ascending=False).iloc[0]
-    tks = generate_trifecta_tickets(df_p, top_n=6)
-    top_combos = " / ".join(tks["買い目"].tolist())
+    tks_df = generate_trifecta_tickets(df_p, top_n=6)
+    top_combos = " / ".join(tks_df["買い目"].tolist())
     tag, score = None, 0.0
     if p1_in >= 0.62 and int(top_row["waku"]) == 1:
         tag = "🛡️ 鉄板イン信頼◎"
@@ -404,15 +405,30 @@ def evaluate_pick_race(df_r, m1, m3):
         return None
     jcd_s = str(df_r["jcd"].iloc[0]).zfill(2)
     r_num = int(df_r["rno"].iloc[0])
+    v_name = VENUE_CODES.get(jcd_s, "")
     return {
+        "jcd": jcd_s,
+        "venue": v_name,
+        "rno": r_num,
         "タイプ": tag,
-        "場・R": f"{jcd_s}:{VENUE_CODES.get(jcd_s, '')} {r_num}R",
+        "場・R": f"{jcd_s}:{v_name} {r_num}R",
         "本命軸": f"{int(top_row['waku'])}枠 {top_row['name']}",
         "1枠1着率": f"{round(p1_in*100, 1)}%",
         "軸1着率": f"{round(float(top_row['p1'])*100, 1)}%",
         "推奨3連単(上位6点)": top_combos,
+        "tickets_df": tks_df,
         "_score": score
     }
+
+def flush_buffers(f_buf, t_buf):
+    saved_rows = 0
+    if f_buf:
+        save_sheet_df("features", pd.concat(f_buf, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"])
+    if t_buf:
+        all_t = pd.concat(t_buf, ignore_index=True)
+        if save_sheet_df("train", all_t, key_cols=["date", "jcd", "rno", "waku"]):
+            saved_rows = len(all_t)
+    return saved_rows
 
 sh_conn, conn_msg = connect_spreadsheet()
 db_status = "☁️ SheetsDB接続済" if sh_conn is not None else f"⚠️ SheetsDB未接続（{conn_msg}）"
@@ -480,15 +496,37 @@ with tabs[0]:
             if not picks:
                 st.warning(f"スキャン完了（{elapsed}秒）しましたが、条件に合致する狙い目レースはありませんでした。")
             else:
-                res_picks = pd.DataFrame(picks).sort_values("_score", ascending=False).drop(columns=["_score"]).reset_index(drop=True)
-                st.session_state["scan_picks"] = res_picks
+                picks_sorted = sorted(picks, key=lambda x: x["_score"], reverse=True)
+                st.session_state["scan_picks_raw"] = picks_sorted
                 st.session_state["scan_is_ml"] = (m1 is not None)
                 st.session_state["scan_elapsed"] = elapsed
 
-    if "scan_picks" in st.session_state:
+    if "scan_picks_raw" in st.session_state:
+        picks_raw = st.session_state["scan_picks_raw"]
         el = st.session_state.get("scan_elapsed", "")
-        st.success(f"🎯 {len(st.session_state['scan_picks'])} レース抽出（{el}秒 / {'LightGBM稼働中' if st.session_state.get('scan_is_ml') else '統計ハイブリッド'}）")
-        st.dataframe(st.session_state["scan_picks"], use_container_width=True, hide_index=True)
+        st.success(f"🎯 {len(picks_raw)} レース抽出（{el}秒 / {'LightGBM稼働中' if st.session_state.get('scan_is_ml') else '統計ハイブリッド'}）")
+
+        table_rows = [
+            {k: v for k, v in item.items() if k not in ("jcd", "venue", "rno", "tickets_df", "_score")}
+            for item in picks_raw
+        ]
+        st.dataframe(pd.DataFrame(table_rows), use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("🏟️ 競艇場ごとの厳選買い目")
+        venue_map = {}
+        for item in picks_raw:
+            v_key = f"{item['jcd']}:{item['venue']}"
+            if v_key not in venue_map:
+                venue_map[v_key] = item
+
+        sel_venue_key = st.selectbox("確認したい競艇場を選択", list(venue_map.keys()), key="pick_venue_sel")
+        best_pick = venue_map[sel_venue_key]
+        st.info(
+            f"**{best_pick['場・R']}** ｜ {best_pick['タイプ']} ｜ 本命軸: **{best_pick['本命軸']}** "
+            f"（1枠1着率: {best_pick['1枠1着率']} / 軸1着率: {best_pick['軸1着率']}）"
+        )
+        st.dataframe(best_pick["tickets_df"], use_container_width=True, hide_index=True)
 
 with tabs[1]:
     c1, c2, c3 = st.columns([2, 2, 1])
@@ -527,11 +565,11 @@ with tabs[1]:
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
 with tabs[2]:
-    st.markdown("並列スキャンで出走表・直前情報・確定結果をまとめて取得し、**「00:全開催場（自動検出）」**にも対応して高速学習します。")
+    st.markdown(f"**最大{MAX_BULK_DAYS}日（約1か月）**まで一括学習できます。10日ごとに途中保存するため、長期間でも安全に蓄積できます。")
     now_jst = datetime.now(JST).date()
     d1, d2 = st.columns(2)
     with d1:
-        start_dt = st.date_input("開始日", value=now_jst - timedelta(days=1), max_value=now_jst - timedelta(days=1), key="bulk_s")
+        start_dt = st.date_input("開始日", value=now_jst - timedelta(days=29), max_value=now_jst - timedelta(days=1), key="bulk_s")
     with d2:
         end_dt = st.date_input("終了日", value=now_jst - timedelta(days=1), max_value=now_jst - timedelta(days=1), key="bulk_e")
     bulk_options = ["00:全開催場（自動検出）"] + [f"{k}:{v}" for k, v in VENUE_CODES.items()]
@@ -539,10 +577,11 @@ with tabs[2]:
     bulk_jcd = bulk_v.split(":")[0]
 
     if st.button("🚀 指定期間の過去レースを一括取得してAIに学習させる", type="primary", use_container_width=True):
+        span_days = (end_dt - start_dt).days + 1
         if start_dt > end_dt:
             st.error("開始日は終了日以前の日付を指定してください。")
-        elif (end_dt - start_dt).days >= 7:
-            st.error("1回あたりの指定は最大7日間（1週間分）までにしてください。")
+        elif span_days > MAX_BULK_DAYS:
+            st.error(f"1回あたりの指定は最大{MAX_BULK_DAYS}日間（1か月分）までにしてください。")
         else:
             t0 = time.time()
             keep_screen_awake()
@@ -553,10 +592,11 @@ with tabs[2]:
                     done_keys.add((str(er["date"]), str(er["jcd"]).zfill(2), int(er["rno"])))
 
             target_jcds = list(VENUE_CODES.keys()) if bulk_jcd == "00" else [bulk_jcd]
-            date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range((end_dt - start_dt).days + 1)]
+            date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range(span_days)]
 
-            f_all, t_all = [], []
+            f_buf, t_buf = [], []
             total_skip = 0
+            total_saved_rows = 0
             last_diag = ""
             prog = st.progress(0, text="開催場とレースを並列取得中...")
 
@@ -583,14 +623,14 @@ with tabs[2]:
                 for j in candidate_jcds:
                     if j in active_venues:
                         df1 = active_venues[j]
-                        f_all.append(df1)
+                        f_buf.append(df1)
                         ranks1 = get_race_result(j, 1, hd_str)
                         if ranks1:
                             g1 = df1.copy()
                             g1["rank"] = g1["waku"].astype(int).map(ranks1)
                             g1 = g1.dropna(subset=["rank"])
                             if not g1.empty:
-                                t_all.append(g1)
+                                t_buf.append(g1)
                     for r in range(2, 13):
                         if (hd_str, j, r) in done_keys:
                             total_skip += 1
@@ -608,26 +648,21 @@ with tabs[2]:
                                 prog.progress(min(99, int(sub_pct * 100)), text=f"{hd_str} 並列取得中... ({done_t}/{len(tasks)}R)")
                             df_r, df_t = fut.result()
                             if df_r is not None and not df_r.empty:
-                                f_all.append(df_r)
+                                f_buf.append(df_r)
                             if df_t is not None and not df_t.empty:
-                                t_all.append(df_t)
+                                t_buf.append(df_t)
 
-            prog.progress(100, text="スプレッドシートへまとめて保存中...")
-            saved_f = save_sheet_df("features", pd.concat(f_all, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"]) if f_all else False
-            saved_t = False
-            total_saved_rows = 0
-            if t_all:
-                all_t_df = pd.concat(t_all, ignore_index=True)
-                saved_t = save_sheet_df("train", all_t_df, key_cols=["date", "jcd", "rno", "waku"])
-                if saved_t:
-                    total_saved_rows = len(all_t_df)
+                if d_idx % 10 == 0 or d_idx == len(date_list):
+                    prog.progress(min(99, int(d_idx / len(date_list) * 100)), text=f"{hd_str} までのデータをシートへ保存中...")
+                    total_saved_rows += flush_buffers(f_buf, t_buf)
+                    f_buf, t_buf = [], []
 
             prog.empty()
             elapsed = round(time.time() - t0, 1)
-            if not saved_f and not saved_t and total_skip == 0:
+            if total_saved_rows == 0 and total_skip == 0:
                 st.warning(f"指定期間に開催データが見つかりませんでした。（{elapsed}秒 / 最終通信ログ: {last_diag}）")
             else:
-                st.success(f"🎉 {elapsed}秒で完了！学習対象 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を反映しました（保存済スキップ: {total_skip}R）")
+                st.success(f"🎉 {elapsed}秒で完了！学習データ {total_saved_rows} 行（{total_saved_rows // 6}レース分）を反映しました（保存済スキップ: {total_skip}R）")
 
 with tabs[3]:
     c1, c2 = st.columns(2)
