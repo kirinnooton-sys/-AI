@@ -136,7 +136,7 @@ HEADERS = {
 def fetch_soup_diag(url):
     if HAS_CFFI and cffi_requests is not None:
         try:
-            res = cffi_requests.get(url, impersonate="chrome120", headers=HEADERS, timeout=10)
+            res = cffi_requests.get(url, impersonate="chrome120", headers=HEADERS, timeout=8)
             if res.status_code == 200 and len(res.text) > 500:
                 return BeautifulSoup(res.text, "html.parser"), f"cffi 200 (len={len(res.text)})"
             last_err = f"cffi HTTP {res.status_code} (len={len(res.text)})"
@@ -146,7 +146,7 @@ def fetch_soup_diag(url):
         last_err = "cffi未導入"
 
     try:
-        res = requests.get(url, headers=HEADERS, timeout=8)
+        res = requests.get(url, headers=HEADERS, timeout=7)
         if res.status_code == 200 and len(res.text) > 500:
             res.encoding = res.apparent_encoding or "utf-8"
             return BeautifulSoup(res.text, "html.parser"), f"req 200 (len={len(res.text)})"
@@ -305,6 +305,20 @@ def get_race_result(jcd, rno, hd):
             if len(ranks) >= 3:
                 return ranks
     return None
+
+def fetch_race_and_result(jcd, rno, hd, fetch_before=True):
+    df_r = get_race_data(jcd, rno, hd, fetch_before=fetch_before)
+    if df_r is None or df_r.empty:
+        return None, None
+    ranks = get_race_result(jcd, rno, hd)
+    df_t = None
+    if ranks:
+        g = df_r.copy()
+        g["rank"] = g["waku"].astype(int).map(ranks)
+        g = g.dropna(subset=["rank"])
+        if not g.empty:
+            df_t = g
+    return df_r, df_t
 
 FEATURE_COLS = [
     "waku", "course_ex", "grade_num", "nat_win", "nat_2ren", "loc_win", "loc_2ren",
@@ -513,7 +527,7 @@ with tabs[1]:
         st.dataframe(generate_trifecta_tickets(df_p, top_n=12), use_container_width=True, hide_index=True)
 
 with tabs[2]:
-    st.markdown("**「00:全開催場（自動検出）」**を選ぶと、その日に開催していた全競艇場を自動で探し出して一括学習します。")
+    st.markdown("並列スキャンで出走表・直前情報・確定結果をまとめて取得し、**「00:全開催場（自動検出）」**にも対応して高速学習します。")
     now_jst = datetime.now(JST).date()
     d1, d2 = st.columns(2)
     with d1:
@@ -530,6 +544,7 @@ with tabs[2]:
         elif (end_dt - start_dt).days >= 7:
             st.error("1回あたりの指定は最大7日間（1週間分）までにしてください。")
         else:
+            t0 = time.time()
             keep_screen_awake()
             existing_t = load_cached_train_df(0)
             done_keys = set()
@@ -539,50 +554,80 @@ with tabs[2]:
 
             target_jcds = list(VENUE_CODES.keys()) if bulk_jcd == "00" else [bulk_jcd]
             date_list = [(start_dt + timedelta(days=i)).strftime("%Y%m%d") for i in range((end_dt - start_dt).days + 1)]
-            total_steps = len(date_list) * len(target_jcds)
-            prog = st.progress(0, text="開催場の確認と一括取得を開始します...")
-            step_cnt, total_saved_rows, skip_cnt = 0, 0, 0
+
+            f_all, t_all = [], []
+            total_skip = 0
             last_diag = ""
+            prog = st.progress(0, text="開催場とレースを並列取得中...")
 
-            for hd_str in date_list:
-                f_day, t_day = [], []
-                for jcd in target_jcds:
-                    step_cnt += 1
-                    v_label = f"{jcd}:{VENUE_CODES[jcd]}"
-                    prog.progress(int(step_cnt / total_steps * 100), text=f"{hd_str} {v_label} を確認・取得中... ({step_cnt}/{total_steps})")
+            for d_idx, hd_str in enumerate(date_list, start=1):
+                prog.progress(int((d_idx - 1) / len(date_list) * 100), text=f"{hd_str} の開催場を確認中... ({d_idx}/{len(date_list)}日目)")
 
-                    df_1r = pd.DataFrame()
-                    if (hd_str, jcd, 1) not in done_keys:
-                        df_1r, last_diag = get_race_data_diag(jcd, 1, hd_str, fetch_before=True)
-                        if df_1r.empty:
-                            continue
+                active_venues = {}
+                check_jcds = [j for j in target_jcds if (hd_str, j, 1) not in done_keys]
+                already_1r_jcds = [j for j in target_jcds if (hd_str, j, 1) in done_keys]
 
-                    for r in range(1, 13):
-                        if (hd_str, jcd, r) in done_keys:
-                            skip_cnt += 1
-                            continue
-                        df_r = get_race_data(jcd, r, hd_str, fetch_before=True) if r > 1 else df_1r
-                        if not df_r.empty:
-                            f_day.append(df_r)
-                            ranks = get_race_result(jcd, r, hd_str)
-                            if ranks:
-                                df_t = df_r.copy()
-                                df_t["rank"] = df_t["waku"].astype(int).map(ranks)
-                                t_day.append(df_t.dropna(subset=["rank"]))
-                        time.sleep(0.15)
+                if check_jcds:
+                    with ThreadPoolExecutor(max_workers=6) as ex:
+                        futs = {ex.submit(get_race_data_diag, j, 1, hd_str, True): j for j in check_jcds}
+                        for fut in as_completed(futs):
+                            j = futs[fut]
+                            df1, d_msg = fut.result()
+                            if not last_diag:
+                                last_diag = f"{j}:{d_msg}"
+                            if df1 is not None and not df1.empty:
+                                active_venues[j] = df1
 
-                if f_day:
-                    save_sheet_df("features", pd.concat(f_day, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"])
-                if t_day:
-                    all_t_day = pd.concat(t_day, ignore_index=True)
-                    if save_sheet_df("train", all_t_day, key_cols=["date", "jcd", "rno", "waku"]):
-                        total_saved_rows += len(all_t_day)
+                candidate_jcds = list(active_venues.keys()) + already_1r_jcds
+                tasks = []
+                for j in candidate_jcds:
+                    if j in active_venues:
+                        df1 = active_venues[j]
+                        f_all.append(df1)
+                        ranks1 = get_race_result(j, 1, hd_str)
+                        if ranks1:
+                            g1 = df1.copy()
+                            g1["rank"] = g1["waku"].astype(int).map(ranks1)
+                            g1 = g1.dropna(subset=["rank"])
+                            if not g1.empty:
+                                t_all.append(g1)
+                    for r in range(2, 13):
+                        if (hd_str, j, r) in done_keys:
+                            total_skip += 1
+                        else:
+                            tasks.append((j, r))
+
+                if tasks:
+                    done_t = 0
+                    with ThreadPoolExecutor(max_workers=5) as ex:
+                        futs = {ex.submit(fetch_race_and_result, j, r, hd_str, True): (j, r) for j, r in tasks}
+                        for fut in as_completed(futs):
+                            done_t += 1
+                            sub_pct = ((d_idx - 1) + done_t / len(tasks)) / len(date_list)
+                            if done_t % 6 == 0 or done_t == len(tasks):
+                                prog.progress(min(99, int(sub_pct * 100)), text=f"{hd_str} 並列取得中... ({done_t}/{len(tasks)}R)")
+                            df_r, df_t = fut.result()
+                            if df_r is not None and not df_r.empty:
+                                f_all.append(df_r)
+                            if df_t is not None and not df_t.empty:
+                                t_all.append(df_t)
+
+            prog.progress(100, text="スプレッドシートへまとめて保存中...")
+            saved_f = save_sheet_df("features", pd.concat(f_all, ignore_index=True), key_cols=["date", "jcd", "rno", "waku"]) if f_all else False
+            saved_t = False
+            total_saved_rows = 0
+            if t_all:
+                all_t_df = pd.concat(t_all, ignore_index=True)
+                saved_t = save_sheet_df("train", all_t_df, key_cols=["date", "jcd", "rno", "waku"])
+                if saved_t:
+                    total_saved_rows = len(all_t_df)
 
             prog.empty()
-            if total_saved_rows == 0 and skip_cnt == 0:
-                st.warning(f"指定期間に開催データが見つかりませんでした。（最終通信ログ: {last_diag}）")
+            elapsed = round(time.time() - t0, 1)
+            if not saved_f and not saved_t and total_skip == 0:
+                st.warning(f"指定期間に開催データが見つかりませんでした。（{elapsed}秒 / 最終通信ログ: {last_diag}）")
             else:
-                st.success(f"🎉 新規 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を保存しました（保存済スキップ: {skip_cnt}R）！")
+                st.success(f"🎉 {elapsed}秒で完了！学習対象 {total_saved_rows} 行（{total_saved_rows // 6}レース分）を反映しました（保存済スキップ: {total_skip}R）")
 
 with tabs[3]:
     c1, c2 = st.columns(2)
