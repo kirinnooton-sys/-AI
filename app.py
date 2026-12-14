@@ -11,6 +11,13 @@ import lightgbm as lgb
 import gspread
 from google.oauth2.service_account import Credentials
 
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CFFI = True
+except Exception:
+    cffi_requests = None
+    HAS_CFFI = False
+
 st.set_page_config(page_title="競艇AI予想ダッシュボード", page_icon="🚤", layout="wide", initial_sidebar_state="collapsed")
 JST = timezone(timedelta(hours=9))
 SPREADSHEET_NAME = "BOAT_AI_DB"
@@ -122,18 +129,30 @@ VENUE_FEATURES = {
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "ja,en-US;q=0.9,en;q=0.8",
+    "Accept-Language": "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7",
+    "Referer": "https://www.boatrace.jp/owpc/pc/race/",
 }
 
 def fetch_soup_diag(url):
+    if HAS_CFFI and cffi_requests is not None:
+        try:
+            res = cffi_requests.get(url, impersonate="chrome120", headers=HEADERS, timeout=10)
+            if res.status_code == 200 and len(res.text) > 500:
+                return BeautifulSoup(res.text, "html.parser"), f"cffi 200 (len={len(res.text)})"
+            last_err = f"cffi HTTP {res.status_code} (len={len(res.text)})"
+        except Exception as e:
+            last_err = f"cffi {type(e).__name__}: {e}"
+    else:
+        last_err = "cffi未導入"
+
     try:
-        res = requests.get(url, headers=HEADERS, timeout=7)
-        if res.status_code == 200:
+        res = requests.get(url, headers=HEADERS, timeout=8)
+        if res.status_code == 200 and len(res.text) > 500:
             res.encoding = res.apparent_encoding or "utf-8"
-            return BeautifulSoup(res.text, "html.parser"), f"HTTP 200 (len={len(res.text)})"
-        return None, f"HTTP {res.status_code}"
+            return BeautifulSoup(res.text, "html.parser"), f"req 200 (len={len(res.text)})"
+        return None, f"{last_err} / req HTTP {res.status_code}"
     except Exception as e:
-        return None, f"{type(e).__name__}: {e}"
+        return None, f"{last_err} / req {type(e).__name__}: {e}"
 
 def fetch_soup(url):
     soup, _ = fetch_soup_diag(url)
@@ -385,7 +404,7 @@ sh_conn, conn_msg = connect_spreadsheet()
 db_status = "☁️ SheetsDB接続済" if sh_conn is not None else f"⚠️ SheetsDB未接続（{conn_msg}）"
 
 st.title("🚤 競艇AI予想ダッシュボード")
-st.caption(f"ステータス: **{db_status}** ｜ 保存先: `{SPREADSHEET_NAME}`")
+st.caption(f"ステータス: **{db_status}** ｜ 保存先: `{SPREADSHEET_NAME}` ｜ 通信: `{'curl_cffi有効' if HAS_CFFI else 'requestsのみ'}`")
 
 tabs = st.tabs(["🔥 狙い目抽出", "🎯 個別予想", "📚 過去一括学習", "🏁 結果回収", "📊 蓄積確認"])
 
@@ -407,16 +426,19 @@ with tabs[0]:
 
         with st.spinner("開催場を確認中..."):
             active_1r = {}
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                futs = {ex.submit(get_race_data, jcd, 1, scan_hd, not fast_mode): jcd for jcd in target_jcds}
+            sample_diag = ""
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                futs = {ex.submit(get_race_data_diag, jcd, 1, scan_hd, not fast_mode): jcd for jcd in target_jcds}
                 for fut in as_completed(futs):
                     jcd = futs[fut]
-                    df1 = fut.result()
+                    df1, d_msg = fut.result()
+                    if not sample_diag:
+                        sample_diag = f"{jcd}:{d_msg}"
                     if df1 is not None and not df1.empty:
                         active_1r[jcd] = df1
 
         if not active_1r:
-            st.warning("指定日に開催中のレースデータが見つかりませんでした。")
+            st.warning(f"指定日に開催中のレースデータが見つかりませんでした。（通信ログ例: {sample_diag}）")
         else:
             picks = []
             for jcd, df1 in active_1r.items():
@@ -427,7 +449,7 @@ with tabs[0]:
             race_tasks = [(jcd, r) for jcd in active_1r for r in range(2, 13)]
             prog = st.progress(0, text=f"開催 {len(active_1r)} 場の2R〜12Rを並列スキャン中...")
             done_cnt = 0
-            with ThreadPoolExecutor(max_workers=8) as ex:
+            with ThreadPoolExecutor(max_workers=6) as ex:
                 futs = {ex.submit(get_race_data, jcd, r, scan_hd, not fast_mode): (jcd, r) for jcd, r in race_tasks}
                 for fut in as_completed(futs):
                     done_cnt += 1
